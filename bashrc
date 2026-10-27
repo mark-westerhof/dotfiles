@@ -184,28 +184,6 @@ function _worksweep_landed() {
     [[ $(git -C "$repo" cherry "$target" "$sq") == -* ]] && echo squashed
 }
 
-# Prints the merged GitLab MR whose head, or one of whose commits, is $3
-# (branch $2, project API base $1). Opt-in: needs GITLAB_TOKEN, jq, and the
-# API base worksweep builds from WORKSWEEP_GITLAB_URL. Catches what the git
-# checks cannot: merges after a history rewrite, or a diverged final squash.
-function _worksweep_mr_merged() {
-    local api=$1 br=$2 tip=$3 mrs iid sha
-    [ -n "$api" ] || return 1
-    mrs=$(curl -sf --max-time 10 -H "PRIVATE-TOKEN: $GITLAB_TOKEN" \
-        "$api/merge_requests?state=merged&per_page=20&source_branch=$(jq -rn --arg b "$br" '$b|@uri')" |
-        jq -r '.[] | "\(.iid) \(.sha)"') || return 1
-    while read -r iid sha; do
-        [ -n "$iid" ] || continue
-        if [ "$sha" = "$tip" ] ||
-            curl -sf --max-time 10 -H "PRIVATE-TOKEN: $GITLAB_TOKEN" \
-                "$api/merge_requests/$iid/commits?per_page=100" | jq -r '.[].id' | grep -qx "$tip"; then
-            echo "MR !$iid"
-            return 0
-        fi
-    done <<<"$mrs"
-    return 1
-}
-
 # Remove worktrees whose branch landed on the default branch, plus their
 # local branch. Dry run unless --apply. A worktree with a worksession tmux
 # session or a process running inside it is reported busy and left alone.
@@ -214,15 +192,13 @@ function _worksweep_mr_merged() {
 # Gitignored keep dirs (WORKSWEEP_KEEP_DIRS, default "scratch") that removal
 # would wipe are moved to WORKSWEEP_ARCHIVE (~/.local/share/worksweep) first;
 # set WORKSWEEP_KEEP_DIRS= (empty) to let them go with the worktree.
-# Set GITLAB_TOKEN and WORKSWEEP_GITLAB_URL (https://gitlab.example.com) to
-# also accept a merged MR as proof.
 function worksweep() {
     if [ $# -lt 1 ]; then
         echo "Usage: worksweep <repo-dir> [--apply]"
         return 1
     fi
 
-    local repo=${1%/} apply=$2 target api= proj archive cwds
+    local repo=${1%/} apply=$2 target archive cwds
     if [ ! -d "$repo/.git" ]; then
         echo "Error: '$repo' is not a git repository"
         return 1
@@ -231,11 +207,6 @@ function worksweep() {
     git -C "$repo" fetch -q --prune origin || return 1
     target=$(git -C "$repo" symbolic-ref -q --short refs/remotes/origin/HEAD || echo origin/main)
     archive="${WORKSWEEP_ARCHIVE:-$HOME/.local/share/worksweep}/$(basename "$(cd "$repo" && pwd)")"
-    if [ -n "$GITLAB_TOKEN" ] && [ -n "$WORKSWEEP_GITLAB_URL" ] && command -v jq >/dev/null; then
-        # git@host:group/proj.git, ssh://git@host:port/group/proj.git, https://host/group/proj.git
-        proj=$(git -C "$repo" remote get-url origin | sed -E 's#\.git$##; s#^[a-z+]+://[^/]+/##; s#^[^@/]+@[^:]+:##')
-        api="${WORKSWEEP_GITLAB_URL%/}/api/v4/projects/$(jq -rn --arg p "$proj" '$p|@uri')"
-    fi
 
     cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
 
@@ -249,7 +220,6 @@ function worksweep() {
             if how=$(_worksweep_landed "$repo" "$br" "$target"); then :
             elif [ -n "$up" ] && git -C "$repo" merge-base --is-ancestor "$br" "$up" &&
                 how=$(_worksweep_landed "$repo" "$up" "$target"); then how="upstream $how"
-            elif how=$(_worksweep_mr_merged "$api" "$br" "$(git -C "$repo" rev-parse "$br")"); then :
             else
                 echo "keep   $wt [$br]"
                 continue
