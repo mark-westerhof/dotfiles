@@ -160,13 +160,126 @@ function worksession() {
             return 1
         fi
     else
-        if ! (cd "$directory" && git worktree add "../${repo_name}-${branch}" -b "$branch" "$base"); then
+        if ! (cd "$directory" && git worktree add --no-track "../${repo_name}-${branch}" -b "$branch" "$base"); then
             echo "Error: failed to create worktree"
             return 1
         fi
     fi
 
     (cd "$worktree_path" && tmux new -s "$session_name")
+}
+
+# Prints how the content of ref $2 reached $3 in repo $1, or fails:
+# ancestor (merge/ff), every commit cherry-picked (rebase-merge, Gerrit),
+# or the collapsed branch diff matches one commit (squash). Patch-ids
+# include context lines, so a rebase over nearby edits reads as not landed.
+function _worksweep_landed() {
+    local repo=$1 ref=$2 target=$3 base sq
+    base=$(git -C "$repo" merge-base "$target" "$ref") || return 1
+    git -C "$repo" merge-base --is-ancestor "$ref" "$target" && { echo ancestor; return 0; }
+    # git cherry patch-ids every target commit since base; bound it on huge repos
+    [ "$(git -C "$repo" rev-list --count "$base..$target")" -le "${WORKSWEEP_MAX_BEHIND:-5000}" ] || return 1
+    git -C "$repo" cherry "$target" "$ref" | grep -q '^+' || { echo cherry-picked; return 0; }
+    sq=$(git -C "$repo" commit-tree "$ref^{tree}" -p "$base" -m _) || return 1
+    [[ $(git -C "$repo" cherry "$target" "$sq") == -* ]] && echo squashed
+}
+
+# Prints the merged GitLab MR whose head, or one of whose commits, is $3
+# (branch $2, project API base $1). Opt-in: needs GITLAB_TOKEN, jq, and the
+# API base worksweep builds from WORKSWEEP_GITLAB_URL. Catches what the git
+# checks cannot: merges after a history rewrite, or a diverged final squash.
+function _worksweep_mr_merged() {
+    local api=$1 br=$2 tip=$3 mrs iid sha
+    [ -n "$api" ] || return 1
+    mrs=$(curl -sf --max-time 10 -H "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+        "$api/merge_requests?state=merged&per_page=20&source_branch=$(jq -rn --arg b "$br" '$b|@uri')" |
+        jq -r '.[] | "\(.iid) \(.sha)"') || return 1
+    while read -r iid sha; do
+        [ -n "$iid" ] || continue
+        if [ "$sha" = "$tip" ] ||
+            curl -sf --max-time 10 -H "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+                "$api/merge_requests/$iid/commits?per_page=100" | jq -r '.[].id' | grep -qx "$tip"; then
+            echo "MR !$iid"
+            return 0
+        fi
+    done <<<"$mrs"
+    return 1
+}
+
+# Remove worktrees whose branch landed on the default branch, plus their
+# local branch. Dry run unless --apply. A worktree with a worksession tmux
+# session or a process running inside it is reported busy and left alone.
+# Never removes a worktree with changes, except edits to files named in
+# WORKSWEEP_NOISE (default package-lock.json, rewritten by any npm install).
+# Gitignored keep dirs (WORKSWEEP_KEEP_DIRS, default "scratch") that removal
+# would wipe are moved to WORKSWEEP_ARCHIVE (~/.local/share/worksweep) first;
+# set WORKSWEEP_KEEP_DIRS= (empty) to let them go with the worktree.
+# Set GITLAB_TOKEN and WORKSWEEP_GITLAB_URL (https://gitlab.example.com) to
+# also accept a merged MR as proof.
+function worksweep() {
+    if [ $# -lt 1 ]; then
+        echo "Usage: worksweep <repo-dir> [--apply]"
+        return 1
+    fi
+
+    local repo=${1%/} apply=$2 target api= proj archive cwds
+    if [ ! -d "$repo/.git" ]; then
+        echo "Error: '$repo' is not a git repository"
+        return 1
+    fi
+
+    git -C "$repo" fetch -q --prune origin || return 1
+    target=$(git -C "$repo" symbolic-ref -q --short refs/remotes/origin/HEAD || echo origin/main)
+    archive="${WORKSWEEP_ARCHIVE:-$HOME/.local/share/worksweep}/$(basename "$(cd "$repo" && pwd)")"
+    if [ -n "$GITLAB_TOKEN" ] && [ -n "$WORKSWEEP_GITLAB_URL" ] && command -v jq >/dev/null; then
+        # git@host:group/proj.git, ssh://git@host:port/group/proj.git, https://host/group/proj.git
+        proj=$(git -C "$repo" remote get-url origin | sed -E 's#\.git$##; s#^[a-z+]+://[^/]+/##; s#^[^@/]+@[^:]+:##')
+        api="${WORKSWEEP_GITLAB_URL%/}/api/v4/projects/$(jq -rn --arg p "$proj" '$p|@uri')"
+    fi
+
+    cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+
+    # First porcelain block is the main worktree; detached worktrees have no branch line
+    git -C "$repo" worktree list --porcelain |
+        awk '/^worktree/{w=substr($0,10); n++} /^branch/ && n>1 {sub("refs/heads/","",$2); print $2 "\t" w}' |
+        while IFS=$'\t' read -r br wt; do
+            local up how kept= dest d
+            up=$(git -C "$repo" rev-parse -q --verify --abbrev-ref "$br@{u}" 2>/dev/null)
+            [ "$up" = "$target" ] && up=
+            if how=$(_worksweep_landed "$repo" "$br" "$target"); then :
+            elif [ -n "$up" ] && git -C "$repo" merge-base --is-ancestor "$br" "$up" &&
+                how=$(_worksweep_landed "$repo" "$up" "$target"); then how="upstream $how"
+            elif how=$(_worksweep_mr_merged "$api" "$br" "$(git -C "$repo" rev-parse "$br")"); then :
+            else
+                echo "keep   $wt [$br]"
+                continue
+            fi
+
+            if [ -n "$(git -C "$wt" status --porcelain | awk -v noise=" ${WORKSWEEP_NOISE-package-lock.json} " \
+                '{ n = split(substr($0, 4), p, "/") } $1 == "??" || !index(noise, " " p[n] " ")')" ]; then
+                echo "dirty  $wt [$br] ($how)"
+                continue
+            fi
+            if tmux has-session -t "=${repo}/${br}" 2>/dev/null ||
+                [ -n "$(printf '%s\n' "$cwds" | awk -v w="$wt" '$0 == w || index($0, w "/") == 1')" ]; then
+                echo "busy   $wt [$br] ($how)"
+                continue
+            fi
+            for d in ${WORKSWEEP_KEEP_DIRS-scratch}; do
+                [ -n "$(ls -A "$wt/$d" 2>/dev/null)" ] && kept="$kept $d/"
+            done
+
+            echo "remove $wt [$br] ($how${kept:+, archives$kept})"
+            [ "$apply" = "--apply" ] || continue
+            if [ -n "$kept" ]; then
+                dest="$archive/${br//\//-}"
+                [ -e "$dest" ] && dest="$dest-$(date +%Y%m%d%H%M%S)"
+                mkdir -p "$dest" || continue
+                for d in $kept; do mv "$wt/$d" "$dest/" || continue 2; done
+            fi
+            # --force only drops WORKSWEEP_NOISE edits; anything else returned "dirty" above
+            git -C "$repo" worktree remove --force "$wt" && git -C "$repo" branch -D "$br"
+        done
 }
 
 # FOS development config helper
