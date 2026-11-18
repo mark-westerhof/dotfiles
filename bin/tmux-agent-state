@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Hook target for Claude Code, Codex and opencode: records the agent's state
+# on its tmux pane as pane options, which tmux-agent-tally and
+# tmux-agent-sessions read. tmux drops them when the pane dies.
+#   @agent_kind    claude|codex|opencode
+#   @agent_state   idle|working|waiting|done
+#   @agent_since   epoch seconds of the last state change
+#   @agent_msg     "Tool · argument" of the last tool call
+#   @agent_session the agent's session id (Codex and opencode, to find the pane again)
+# Usage: tmux-agent-state <kind> <idle|working|waiting|done|clear> [msg]
+# With no msg and a hook JSON on stdin, the message comes from that JSON.
+# Prints nothing and always exits 0: for Codex PermissionRequest an empty
+# reply means "no decision", so the normal approval prompt still shows.
+kind=$1 state=$2 msg=$3
+[ -n "$kind" ] && [ -n "$state" ] || exit 0
+# Codex runs hooks from its shared app-server daemon and opencode runs plugins
+# in its shared server, so $TMUX_PANE there is whichever pane first started
+# that process (or unset). Their pane is looked up from the hook JSON below.
+case $kind in codex|opencode) shared=1 ;; *) shared='' ;; esac
+[ -n "$TMUX_PANE" ] || [ -n "$shared" ] || exit 0
+pane=$TMUX_PANE
+
+event='' tool='' arg='' cwd='' session=''
+if [ -z "$msg" ] && [ ! -t 0 ] && command -v jq >/dev/null 2>&1; then
+  # One field per line: hook event, tool name, its main argument, cwd, session id.
+  parsed=$(jq -r '.hook_event_name // "", .tool_name // "",
+                  ((.tool_input.command // .tool_input.file_path // "") | tostring),
+                  .cwd // "", .session_id // ""
+                  | tostring | gsub("[\\t\\n\\r]+"; " ")' 2>/dev/null)
+  { IFS= read -r event; IFS= read -r tool; IFS= read -r arg; IFS= read -r cwd; IFS= read -r session; } <<<"$parsed"
+  if [ -n "$tool" ]; then
+    # Claude's question dialog waits on you until it is answered (PostToolUse).
+    [ "$tool" = AskUserQuestion ] && [ "$event" = PreToolUse ] && state=waiting
+    msg=$tool
+    [ -n "$arg" ] && msg="$tool · $arg"
+    msg=${msg:0:80}
+  fi
+fi
+
+# The pane for a Codex or opencode hook: the one already tied to this session,
+# else one with a $kind process whose path is the session's cwd (preferring $TMUX_PANE).
+agent_pane() {
+  awk -v cwd="$cwd" -v session="$session" -v hint="$TMUX_PANE" -v kind="$kind" '
+    FNR == NR { comm = $3; sub(/.*\//, "", comm); parent[$1] = $2; if (comm == kind) agent[$1] = 1; next }
+    { path = $0; sub(/^[^ ]* [^ ]* [^ ]* /, "", path); panepid[$2] = $1; ppath[$1] = path; psess[$1] = $3 }
+    END {
+      # Walk up from each agent process to the pane whose shell it runs under.
+      for (p in agent) {
+        d = 0
+        for (q = p; q != "" && d++ < 64; q = parent[q]) if (q in panepid) { has[panepid[q]] = 1; break }
+      }
+      # A pane already tied to the session wins, even after the agent exited (SessionEnd).
+      if (session != "") for (id in psess) if (psess[id] == session) { print id; exit }
+      for (id in has) if (ppath[id] == cwd && (best == "" || id == hint)) best = id
+      if (best != "") print best
+    }' <(ps -A -o pid= -o ppid= -o comm=) \
+       <(tmux list-panes -a -F '#{pane_id} #{pane_pid} #{?@agent_session,#{@agent_session},-} #{pane_current_path}' 2>/dev/null)
+}
+if [ -n "$shared" ] && [ -n "$cwd$session" ]; then
+  pane=$(agent_pane)
+fi
+[ -n "$pane" ] || exit 0
+
+if [ "$state" = clear ]; then
+  tmux set -pu -t "$pane" @agent_kind \; set -pu -t "$pane" @agent_state \; \
+    set -pu -t "$pane" @agent_since \; set -pu -t "$pane" @agent_msg \; \
+    set -pu -t "$pane" @agent_session \; refresh-client -S >/dev/null 2>&1
+  exit 0
+fi
+
+old=$(tmux display -p -t "$pane" '#{@agent_state}' 2>/dev/null)
+set -- set -p -t "$pane" @agent_kind "$kind" \; set -p -t "$pane" @agent_state "$state"
+[ "$old" != "$state" ] && set -- "$@" \; set -p -t "$pane" @agent_since "$(date +%s)"
+[ -n "$msg" ] && set -- "$@" \; set -p -t "$pane" @agent_msg "$msg"
+[ -n "$shared" ] && [ -n "$session" ] && set -- "$@" \; set -p -t "$pane" @agent_session "$session"
+tmux "$@" \; refresh-client -S >/dev/null 2>&1
+exit 0

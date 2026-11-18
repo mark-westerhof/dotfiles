@@ -39,6 +39,20 @@ ln -sf $CHECKOUT_PATH/claude/claude-statusline.sh ~/claude-statusline.sh
 mkdir -p ~/.config/opencode
 ln -sf $CHECKOUT_PATH/opencode/tui.json ~/.config/opencode/tui.json
 
+# Agent states for the tmux bar and session switcher (bin/tmux-agent-state).
+# Codex reads a standalone ~/.codex/hooks.json; opencode loads plugins from its
+# plugins directory. Claude's settings.json is local with many other keys, so
+# the hooks are merged into it (backup first); re-running the merge is harmless.
+mkdir -p ~/.codex ~/.config/opencode/plugins
+ln -sf $CHECKOUT_PATH/codex/hooks.json ~/.codex/hooks.json
+ln -sf $CHECKOUT_PATH/opencode/plugins/tmux-agents.ts ~/.config/opencode/plugins/tmux-agents.ts
+if [ -f ~/.claude/settings.json ]; then
+    cp ~/.claude/settings.json ~/.claude/settings.json.bak
+    jq -s '.[0] * .[1]' ~/.claude/settings.json.bak $CHECKOUT_PATH/claude/hooks.json > ~/.claude/settings.json
+else
+    cp $CHECKOUT_PATH/claude/hooks.json ~/.claude/settings.json
+fi
+
 # Tree-sitter CLI, which nvim-treesitter (main branch) uses to compile parsers.
 # Taken from the release binary rather than npm: grammar repos list
 # tree-sitter-cli as a devDependency, so Volta's shim refuses to run a global
@@ -53,8 +67,11 @@ mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/tree-sitter/tree-sitter/releases/latest/download/tree-sitter-$TS_PLATFORM.gz" | gunzip > ~/.local/bin/tree-sitter
 chmod +x ~/.local/bin/tree-sitter
 
-# Git segment for the tmux bar
+# Git and agent segments for the tmux bar, and the agent-aware session switcher
 ln -sf $CHECKOUT_PATH/bin/tmux-git-status ~/.local/bin/tmux-git-status
+ln -sf $CHECKOUT_PATH/bin/tmux-agent-state ~/.local/bin/tmux-agent-state
+ln -sf $CHECKOUT_PATH/bin/tmux-agent-tally ~/.local/bin/tmux-agent-tally
+ln -sf $CHECKOUT_PATH/bin/tmux-agent-sessions ~/.local/bin/tmux-agent-sessions
 
 # relay (phase-by-phase agent harness), from its own checkout when present
 if [ -x ~/build/github/relay/bin/relay ]; then

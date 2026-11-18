@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Session switcher for tmux-agent-state: an fzf list of sessions with the ones
+# whose agent waits for input on top (longest wait first), and a live preview
+# of that agent's pane. Opened by `prefix s` and by clicking the waiting pill.
+# Usage: tmux-agent-sessions [client]
+#   enter switch · ctrl-y approve · ctrl-w waiting only · ctrl-x kill · ctrl-r refresh
+# fzf calls back into this script with: list [--waiting] | preview <session> |
+#   approve <session> | kill <session> <client> | header | toggle
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+TAB=$(printf '\t')
+US=$(printf '\037')   # pane line separator: tmux escapes it in formats, but read keeps empty fields, unlike tabs
+BG='#282c34' FG='#abb2bf' BORDER='#3b4048' DIM='#5c6370' SEL='#2c313a'
+I_WAITING=$'\xf3\xb0\xb9\x87'   # nf-md-hand_back_right
+I_WORKING=$'\xf3\xb0\xa6\x96'   # nf-md-progress_clock
+I_DONE=$'\xf3\xb0\x97\xa0'      # nf-md-check_circle
+I_IDLE=$'\xf3\xb0\x92\xb2'      # nf-md-sleep
+I_CLAUDE=$'\xee\xb2\x82'        # nf-cod-claude
+I_CODEX=$'\xee\xb2\x81'         # nf-cod-openai
+I_OPENCODE=$'\xee\xb1\xa7'      # nf-cod-agent (opencode has no logo)
+I_SEARCH=$'\xee\xa9\xad'        # nf-cod-search
+
+# 24-bit ANSI foreground from #rrggbb
+ansi() { local h=${1#\#}; printf '\033[38;2;%d;%d;%dm' "$((16#${h:0:2}))" "$((16#${h:2:2}))" "$((16#${h:4:2}))"; }
+
+load_colours() {
+  local c
+  c=$(tmux show -gv @agent_waiting \; show -gv @agent_working \; show -gv @agent_done \; show -gv @host_accent 2>/dev/null)
+  { read -r C_WAITING; read -r C_WORKING; read -r C_DONE; read -r ACCENT; } <<<"$c"
+  C_WAITING=${C_WAITING:-#d19a66} C_WORKING=${C_WORKING:-#61afef} C_DONE=${C_DONE:-#98c379} ACCENT=${ACCENT:-#61afef}
+}
+
+# All panes, one per line: session, pane, kind, state, since, command,
+# window index, window name, active pane of the active window, message.
+# An agent pane back at a plain shell (agent killed without SessionEnd) reads as no agent.
+panes() {
+  tmux list-panes "$@" -F "#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}" 2>/dev/null |
+    awk -F '\t' -v OFS="$US" '$6 ~ /^-?(bash|zsh|sh|fish|login)$/ { $3 = ""; $4 = "" } { $1 = $1; print }'
+}
+
+# awk helpers shared by list and preview: urgency rank and age text.
+AWK_LIB='
+function rank(kind, state) {
+  if (kind == "") return 4
+  if (state == "waiting") return 0
+  if (state == "working") return 1
+  if (state == "done") return 2
+  return 3
+}
+function age(s,   d) {
+  d = now - s
+  if (s == "" || d < 0) return ""
+  if (d < 60) return d "s"
+  if (d < 3600) return int(d / 60) "m"
+  if (d < 86400) return int(d / 3600) "h"
+  return int(d / 86400) "d"
+}'
+
+cmd_list() {
+  load_colours
+  local only_waiting=0
+  [ "$1" = --waiting ] && only_waiting=1
+  panes -a | awk -F "$US" -v now="$(date +%s)" -v only="$only_waiting" \
+    -v c0="$(ansi "$C_WAITING")" -v c1="$(ansi "$C_WORKING")" -v c2="$(ansi "$C_DONE")" -v c3="$(ansi "$DIM")" \
+    -v dim="$(ansi "$DIM")" -v rst=$'\033[0m' \
+    -v i0="$I_WAITING" -v i1="$I_WORKING" -v i2="$I_DONE" -v i3="$I_IDLE" \
+    -v lclaude="$I_CLAUDE" -v lcodex="$I_CODEX" -v lopencode="$I_OPENCODE" "$AWK_LIB"'
+    BEGIN { col[0] = c0; col[1] = c1; col[2] = c2; col[3] = c3; icon[0] = i0; icon[1] = i1; icon[2] = i2; icon[3] = i3
+            logo["claude"] = lclaude; logo["codex"] = lcodex; logo["opencode"] = lopencode }
+    {
+      s = $1
+      if (!(s in best)) { order[n++] = s; best[s] = 4; agents[s] = 0; logos[s] = "" }
+      r = rank($3, $4)
+      if (r == 4) next
+      if (r < best[s] || (r == best[s] && $5 < since[s])) { best[s] = r; since[s] = $5 }
+      lg = ($3 in logo) ? logo[$3] : logo["opencode"]
+      logos[s] = logos[s] col[r] lg rst " "
+      agents[s]++
+      if (agents[s] > maxagents) maxagents = agents[s]
+    }
+    END {
+      for (k = 0; k < n; k++) if (length(order[k]) > w) w = length(order[k])
+      for (k = 0; k < n; k++) {
+        s = order[k]; r = best[s]
+        if (only && r != 0) continue
+        # Session name with its parent/ prefix dimmed; the rest stays uncoloured
+        # so fzf can colour it (and highlight it on the selected row).
+        name = s; p = match(s, /.*\//)
+        if (p) name = dim substr(s, 1, RLENGTH) rst substr(s, RLENGTH + 1)
+        pad = sprintf("%" (w - length(s) + 2) "s", "")
+        lpad = sprintf("%" (2 * (maxagents - agents[s]) + 1) "s", "")
+        ic = (r < 4) ? col[r] icon[r] rst : " "
+        a = (r < 4) ? dim age(since[s]) rst : ""
+        key = (r == 0) ? sprintf("%015d", since[s]) : s
+        printf "%d\t%s\t%s\t%s  %s%s%s%s%s\n", r, key, s, ic, name, pad, logos[s], lpad, a
+      }
+    }' | sort -t "$TAB" -k1,1n -k2,2 | cut -f3-
+}
+
+# The pane the switcher talks about: the session's most urgent agent, else its active pane.
+# Prints the panes() line for it.
+target_pane() {
+  local line
+  line=$(panes -s -t "=$1" | awk -F "$US" "$AWK_LIB"'
+    { r = rank($3, $4); if (r < 4 && (best == "" || r < br || (r == br && $5 < bs))) { best = $0; br = r; bs = $5 } }
+    $9 == 1 { active = $0 }
+    END { print (best != "") ? best : active }')
+  printf '%s\n' "$line"
+}
+
+cmd_preview() {
+  local s=$1 line pane kind state since win wname msg colour icon lines out
+  load_colours
+  line=$(target_pane "$s")
+  [ -n "$line" ] || { echo "no session $s"; return; }
+  IFS="$US" read -r _ pane kind state since _ win wname _ msg <<<"$line"
+  case $state in
+    waiting) colour=$C_WAITING ;; working) colour=$C_WORKING ;; done) colour=$C_DONE ;; *) colour=$DIM ;;
+  esac
+  case $kind in
+    claude) icon=$I_CLAUDE ;; codex) icon=$I_CODEX ;; opencode) icon=$I_OPENCODE ;; *) icon='' ;;
+  esac
+  local hdr=''
+  [ -n "$icon" ] && hdr+="$(ansi "$colour")$icon "
+  hdr+="$(ansi "$FG")$s $(ansi "$DIM")· $win:$wname"
+  if [ -n "$kind" ]; then
+    hdr+="  $(ansi "$colour")${state:-idle}"
+    [ -n "$since" ] && hdr+=" $(awk -v now="$(date +%s)" -v s="$since" "$AWK_LIB"' BEGIN { print age(s) }')"
+    [ -n "$msg" ] && hdr+="$(ansi "$DIM") · $msg"
+  fi
+  printf '%s\033[0m\n' "$hdr"
+  printf '%s%s\033[0m\n' "$(ansi "$BORDER")" "$(printf '%*s' "${FZF_PREVIEW_COLUMNS:-80}" '' | sed 's/ /─/g')"
+  # The prompt sits at the bottom of the pane: drop trailing blank lines and
+  # show the last screenful.
+  lines=$(( ${FZF_PREVIEW_LINES:-40} - 2 ))
+  out=$(tmux capture-pane -ep -t "$pane" 2>/dev/null)
+  printf '%s\n' "$out" | awk '{ l[NR] = $0; t = $0; gsub(/\033\[[0-9;:]*[A-Za-z]/, "", t); if (t ~ /[^ \t]/) last = NR }
+    END { for (i = 1; i <= last; i++) print l[i] }' | tail -n "$lines"
+}
+
+cmd_approve() {
+  local line pane kind state
+  line=$(target_pane "$1")
+  IFS="$US" read -r _ pane kind state _ <<<"$line"
+  [ "$state" = waiting ] || return 0
+  case $kind in
+    codex) tmux send-keys -t "$pane" y ;;
+    claude|opencode) tmux send-keys -t "$pane" Enter ;;
+    *) return 0 ;;
+  esac
+  # No hook fires on approval itself (only after the tool finishes), so mark
+  # it working here; the agent's next hook takes over from there.
+  tmux set -p -t "$pane" @agent_state working \; set -p -t "$pane" @agent_since "$(date +%s)" \; \
+    refresh-client -S >/dev/null 2>&1
+}
+
+cmd_kill() {
+  local s=$1 client=$2 current
+  if [ -n "$client" ]; then
+    current=$(tmux display -p -c "$client" '#{client_session}' 2>/dev/null)
+  else
+    current=$(tmux display -p '#{client_session}' 2>/dev/null)
+  fi
+  [ "$s" = "$current" ] && return 0
+  tmux kill-session -t "=$s" 2>/dev/null
+}
+
+cmd_header() {
+  load_colours
+  local counts w k d
+  counts=$(panes -a | awk -F "$US" '$3 != "" { c[$4]++ } END { print c["waiting"] + 0, c["working"] + 0, c["done"] + 0 }')
+  read -r w k d <<<"$counts"
+  printf '%s%s %d waiting  %s%s %d working  %s%s %d done\n%senter switch · ^y approve · ^w waiting only · ^x kill · ^r refresh · esc close\033[0m' \
+    "$(ansi "$C_WAITING")" "$I_WAITING" "$w" "$(ansi "$C_WORKING")" "$I_WORKING" "$k" \
+    "$(ansi "$C_DONE")" "$I_DONE" "$d" "$(ansi "$DIM")"
+}
+
+cmd_toggle() {
+  case $FZF_PROMPT in
+    *waiting*) printf "change-prompt(%s  )+reload('%s' list)" "$I_SEARCH" "$self" ;;
+    *) printf "change-prompt(%s waiting  )+reload('%s' list --waiting)" "$I_WAITING" "$self" ;;
+  esac
+}
+
+main() {
+  local client=$1 fzf sel
+  case $client in *'#{'*) client='' ;; esac   # an unexpanded format: use the default client
+  fzf=$(command -v fzf 2>/dev/null)
+  [ -n "$fzf" ] || fzf=$HOME/.fzf/bin/fzf
+  load_colours
+  # --no-popup: we already run in a popup, and FZF_DEFAULT_OPTS may say --tmux.
+  sel=$("$self" list | "$fzf" --ansi --delimiter "$TAB" --with-nth 2.. --accept-nth 1 \
+    --no-popup --layout reverse --no-sort --cycle --info inline-right --pointer '▌' --gutter ' ' \
+    --prompt "$I_SEARCH  " --header-first \
+    --preview "'$self' preview {1}" --preview-window right,50%,border-left,nowrap,~2 \
+    --bind "load:transform-header('$self' header)" \
+    --bind "ctrl-y:execute-silent('$self' approve {1})+reload('$self' list)+refresh-preview" \
+    --bind "ctrl-w:transform('$self' toggle)" \
+    --bind "ctrl-x:execute-silent('$self' kill {1} '$client')+reload('$self' list)" \
+    --bind "ctrl-r:reload('$self' list)+refresh-preview" \
+    --color "bg:$BG,fg:$FG,bg+:$SEL,fg+:$ACCENT:bold,hl:$ACCENT,hl+:$ACCENT:bold" \
+    --color "border:$BORDER,separator:$BORDER,scrollbar:$BORDER,preview-border:$BORDER" \
+    --color "info:$DIM,header:$DIM,prompt:$ACCENT,pointer:$ACCENT,gutter:$BG,query:$FG,spinner:$ACCENT") || exit 0
+  [ -n "$sel" ] || exit 0
+  if [ -n "$client" ]; then
+    tmux switch-client -c "$client" -t "=$sel"
+  else
+    tmux switch-client -t "=$sel"
+  fi
+}
+
+case $1 in
+  list) shift; cmd_list "$@" ;;
+  preview) cmd_preview "$2" ;;
+  approve) cmd_approve "$2" ;;
+  kill) cmd_kill "$2" "$3" ;;
+  header) cmd_header ;;
+  toggle) cmd_toggle ;;
+  *) main "$1" ;;
+esac

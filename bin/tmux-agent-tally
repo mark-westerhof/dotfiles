@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Agent segment for the right of the tmux bar: a filled pill while any agent
+# on the server waits for input, then counts of working and finished agents.
+# Prints nothing when no agent runs, so the segment and its separator vanish.
+# The pill is a range=user|agents, so clicking it opens tmux-agent-sessions.
+DIM='#5c6370' BG='#282c34'
+HAND=$'\xf3\xb0\xb9\x87'     # nf-md-hand_back_right (U+F0E47)
+CLOCK=$'\xf3\xb0\xa6\x96'    # nf-md-progress_clock (U+F0996)
+CHECK=$'\xf3\xb0\x97\xa0'    # nf-md-check_circle (U+F05E0)
+LEFT=$'\xee\x82\xb6' RIGHT=$'\xee\x82\xb4'   # powerline round caps (U+E0B6, U+E0B4)
+
+waiting=0 working=0 finished=0
+while IFS='|' read -r state cmd; do
+  case $cmd in bash|zsh|sh|fish|-bash|-zsh|-sh|-fish|login) continue ;; esac
+  case $state in
+    waiting) waiting=$((waiting + 1)) ;;
+    working) working=$((working + 1)) ;;
+    done) finished=$((finished + 1)) ;;
+  esac
+done < <(tmux list-panes -a -F '#{@agent_state}|#{pane_current_command}' -f '#{@agent_state}' 2>/dev/null)
+
+[ $((waiting + working + finished)) -gt 0 ] || exit 0
+
+colours=$(tmux show -gv @agent_waiting \; show -gv @agent_working \; show -gv @agent_done 2>/dev/null)
+{ read -r W; read -r K; read -r D; } <<<"$colours"
+W=${W:-#d19a66} K=${K:-#61afef} D=${D:-#98c379}
+
+out=''
+[ "$waiting" -gt 0 ] && out+="#[range=user|agents]#[fg=$W]$LEFT#[bg=$W,fg=$BG,bold] $HAND  $waiting waiting #[bg=default,fg=$W]$RIGHT#[norange,nobold] "
+[ "$working" -gt 0 ] && out+="#[fg=$K]$CLOCK $working "
+[ "$finished" -gt 0 ] && out+="#[fg=$D]$CHECK $finished "
+printf '%s#[fg=%s]│ ' "$out" "$DIM"
