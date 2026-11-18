@@ -10,14 +10,25 @@ CHECK=$'\xf3\xb0\x97\xa0'    # nf-md-check_circle (U+F05E0)
 LEFT=$'\xee\x82\xb6' RIGHT=$'\xee\x82\xb4'   # powerline round caps (U+E0B6, U+E0B4)
 
 waiting=0 working=0 finished=0
-while IFS='|' read -r state cmd; do
-  case $cmd in bash|zsh|sh|fish|-bash|-zsh|-sh|-fish|login) continue ;; esac
+while IFS='|' read -r state kind pid cmd; do
+  case $kind in
+    relay|bugdesk)
+      # An orchestrator's pane is usually at a shell (TUI detached, view quit),
+      # so its process decides instead: a run that died while working stopped
+      # on its own and waits on you; one that died done or idle is gone.
+      if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+        case $state in working|waiting) state=waiting ;; *) continue ;; esac
+      fi ;;
+    *)
+      # An agent pane back at a plain shell (agent killed without SessionEnd) has no agent.
+      case $cmd in bash|zsh|sh|fish|-bash|-zsh|-sh|-fish|login) continue ;; esac ;;
+  esac
   case $state in
     waiting) waiting=$((waiting + 1)) ;;
     working) working=$((working + 1)) ;;
     done) finished=$((finished + 1)) ;;
   esac
-done < <(tmux list-panes -a -F '#{@agent_state}|#{pane_current_command}' -f '#{@agent_state}' 2>/dev/null)
+done < <(tmux list-panes -a -F '#{@agent_state}|#{@agent_kind}|#{@agent_pid}|#{pane_current_command}' -f '#{@agent_state}' 2>/dev/null)
 
 [ $((waiting + working + finished)) -gt 0 ] || exit 0
 

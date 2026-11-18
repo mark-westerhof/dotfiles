@@ -7,11 +7,17 @@
 #   @agent_since   epoch seconds of the last state change
 #   @agent_msg     "Tool · argument" of the last tool call
 #   @agent_session the agent's session id (Codex and opencode, to find the pane again)
+#   @agent_pid     $TMUX_AGENT_PID: the orchestrator process (relay, bugdesk), so
+#                  the readers can tell a run that died from one that is still on
 # Usage: tmux-agent-state <kind> <idle|working|waiting|done|clear> [msg]
+# relay and Bug Desk report one run as one agent, from outside their pane's
+# foreground process. They set TMUX_AGENT_STATE=off for the agents they start,
+# whose own hooks would otherwise write onto the orchestrator's pane.
 # With no msg and a hook JSON on stdin, the message comes from that JSON.
 # Prints nothing and always exits 0: for Codex PermissionRequest an empty
 # reply means "no decision", so the normal approval prompt still shows.
 kind=$1 state=$2 msg=$3
+[ "$TMUX_AGENT_STATE" = off ] && exit 0
 [ -n "$kind" ] && [ -n "$state" ] || exit 0
 # Codex runs hooks from its shared app-server daemon and opencode runs plugins
 # in its shared server, so $TMUX_PANE there is whichever pane first started
@@ -64,7 +70,7 @@ fi
 if [ "$state" = clear ]; then
   tmux set -pu -t "$pane" @agent_kind \; set -pu -t "$pane" @agent_state \; \
     set -pu -t "$pane" @agent_since \; set -pu -t "$pane" @agent_msg \; \
-    set -pu -t "$pane" @agent_session \; refresh-client -S >/dev/null 2>&1
+    set -pu -t "$pane" @agent_session \; set -pu -t "$pane" @agent_pid \; refresh-client -S >/dev/null 2>&1
   exit 0
 fi
 
@@ -73,5 +79,10 @@ set -- set -p -t "$pane" @agent_kind "$kind" \; set -p -t "$pane" @agent_state "
 [ "$old" != "$state" ] && set -- "$@" \; set -p -t "$pane" @agent_since "$(date +%s)"
 [ -n "$msg" ] && set -- "$@" \; set -p -t "$pane" @agent_msg "$msg"
 [ -n "$shared" ] && [ -n "$session" ] && set -- "$@" \; set -p -t "$pane" @agent_session "$session"
+if [ -n "$TMUX_AGENT_PID" ]; then
+  set -- "$@" \; set -p -t "$pane" @agent_pid "$TMUX_AGENT_PID"
+else
+  set -- "$@" \; set -pu -t "$pane" @agent_pid
+fi
 tmux "$@" \; refresh-client -S >/dev/null 2>&1
 exit 0

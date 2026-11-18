@@ -17,6 +17,8 @@ I_IDLE=$'\xf3\xb0\x92\xb2'      # nf-md-sleep
 I_CLAUDE=$'\xee\xb2\x82'        # nf-cod-claude
 I_CODEX=$'\xee\xb2\x81'         # nf-cod-openai
 I_OPENCODE=$'\xee\xb1\xa7'      # nf-cod-agent (opencode has no logo)
+I_RELAY=$'\xf3\xb0\x91\xae'     # nf-md-run_fast (relay's own icon)
+I_BUGDESK=$'\xf3\xb0\x83\xa4'   # nf-md-bug
 I_SEARCH=$'\xee\xa9\xad'        # nf-cod-search
 
 # 24-bit ANSI foreground from #rrggbb
@@ -30,11 +32,24 @@ load_colours() {
 }
 
 # All panes, one per line: session, pane, kind, state, since, command,
-# window index, window name, active pane of the active window, message.
+# window index, window name, active pane of the active window, message, orchestrator pid.
 # An agent pane back at a plain shell (agent killed without SessionEnd) reads as no agent.
+# relay and Bug Desk report from outside their pane, which is usually at a shell,
+# so their recorded pid decides instead: dead while working reads as waiting
+# ("exited unexpectedly"), dead while waiting stays waiting, dead otherwise is no agent.
 panes() {
-  tmux list-panes "$@" -F "#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}" 2>/dev/null |
-    awk -F '\t' -v OFS="$US" '$6 ~ /^-?(bash|zsh|sh|fish|login)$/ { $3 = ""; $4 = "" } { $1 = $1; print }'
+  tmux list-panes "$@" -F "#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}$TAB#{@agent_pid}" 2>/dev/null |
+    awk -F '\t' -v OFS="$US" '
+      function alive(pid) { return pid !~ /^[0-9]+$/ || system("kill -0 " pid " 2>/dev/null") == 0 }
+      $3 == "relay" || $3 == "bugdesk" {
+        if ($11 != "" && !alive($11)) {
+          if ($4 == "working") { $4 = "waiting"; $10 = "exited unexpectedly" }
+          else if ($4 != "waiting") { $3 = ""; $4 = "" }
+        }
+        $1 = $1; print; next
+      }
+      $6 ~ /^-?(bash|zsh|sh|fish|login)$/ { $3 = ""; $4 = "" }
+      { $1 = $1; print }'
 }
 
 # awk helpers shared by list and preview: urgency rank and age text.
@@ -63,9 +78,11 @@ cmd_list() {
     -v c0="$(ansi "$C_WAITING")" -v c1="$(ansi "$C_WORKING")" -v c2="$(ansi "$C_DONE")" -v c3="$(ansi "$DIM")" \
     -v dim="$(ansi "$DIM")" -v rst=$'\033[0m' \
     -v i0="$I_WAITING" -v i1="$I_WORKING" -v i2="$I_DONE" -v i3="$I_IDLE" \
-    -v lclaude="$I_CLAUDE" -v lcodex="$I_CODEX" -v lopencode="$I_OPENCODE" "$AWK_LIB"'
+    -v lclaude="$I_CLAUDE" -v lcodex="$I_CODEX" -v lopencode="$I_OPENCODE" \
+    -v lrelay="$I_RELAY" -v lbugdesk="$I_BUGDESK" "$AWK_LIB"'
     BEGIN { col[0] = c0; col[1] = c1; col[2] = c2; col[3] = c3; icon[0] = i0; icon[1] = i1; icon[2] = i2; icon[3] = i3
-            logo["claude"] = lclaude; logo["codex"] = lcodex; logo["opencode"] = lopencode }
+            logo["claude"] = lclaude; logo["codex"] = lcodex; logo["opencode"] = lopencode
+            logo["relay"] = lrelay; logo["bugdesk"] = lbugdesk }
     {
       s = $1
       if (!(s in best)) { order[n++] = s; best[s] = 4; agents[s] = 0; logos[s] = "" }
@@ -112,12 +129,13 @@ cmd_preview() {
   load_colours
   line=$(target_pane "$s")
   [ -n "$line" ] || { echo "no session $s"; return; }
-  IFS="$US" read -r _ pane kind state since _ win wname _ msg <<<"$line"
+  IFS="$US" read -r _ pane kind state since _ win wname _ msg _ <<<"$line"
   case $state in
     waiting) colour=$C_WAITING ;; working) colour=$C_WORKING ;; done) colour=$C_DONE ;; *) colour=$DIM ;;
   esac
   case $kind in
-    claude) icon=$I_CLAUDE ;; codex) icon=$I_CODEX ;; opencode) icon=$I_OPENCODE ;; *) icon='' ;;
+    claude) icon=$I_CLAUDE ;; codex) icon=$I_CODEX ;; opencode) icon=$I_OPENCODE ;;
+    relay) icon=$I_RELAY ;; bugdesk) icon=$I_BUGDESK ;; *) icon='' ;;
   esac
   local hdr=''
   [ -n "$icon" ] && hdr+="$(ansi "$colour")$icon "
@@ -143,6 +161,7 @@ cmd_approve() {
   IFS="$US" read -r _ pane kind state _ <<<"$line"
   [ "$state" = waiting ] || return 0
   case $kind in
+    relay|bugdesk) return 0 ;;   # a run's question isn't a y/n prompt in its pane
     codex) tmux send-keys -t "$pane" y ;;
     claude|opencode) tmux send-keys -t "$pane" Enter ;;
     *) return 0 ;;
