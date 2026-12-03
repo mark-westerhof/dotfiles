@@ -6,6 +6,10 @@
 font-family = JetBrainsMono Nerd Font
 font-size = 14.5
 adjust-cell-height = 4
+# JetBrains Mono lacks U+29C9 (⧉, Claude Code's background-task marker). Left to
+# automatic fallback, Ghostty 1.4.0 sometimes draws a wrong STIX Two Math glyph
+# (an oversized integral); pinning one fallback face avoids the mismatch.
+font-codepoint-map = U+29C9=Apple Symbols
 
 # Window
 window-padding-x = 14
