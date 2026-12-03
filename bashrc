@@ -31,15 +31,60 @@ export HISTCONTROL=erasedups
 # alacritty ask macOS for attention, which bounces the dock icon.
 bind 'set bell-style none' 2>/dev/null
 
-# fzf
-[ -f "$HOME/.fzf.bash" ] && source $HOME/.fzf.bash
+# Run `"$@"` and source what it prints, keeping the output in a cache file.
+# Endpoint agents make every program launch here slow, so a normal shell start
+# only does [[ -nt ]] checks (builtins, no launches) and sources the cache.
+# The cache rebuilds itself when $2 (the program that generates it) or this
+# file is newer than it. To force a rebuild: rm -r ~/.cache/bashrc
+_cached_source() {  # <name> <program> <command...>
+    local cache="${XDG_CACHE_HOME:-$HOME/.cache}/bashrc/$1.bash" prog=$2
+    shift 2
+    if [[ ! -s $cache || $prog -nt $cache || ${BASH_SOURCE[0]} -nt $cache ]]; then
+        mkdir -p "${cache%/*}" && "$@" > "$cache.tmp" && mv "$cache.tmp" "$cache"
+    fi
+    [[ -s $cache ]] && . "$cache"
+}
+
+# fzf key bindings and completion: what ~/.fzf.bash does (eval "$(fzf --bash)"),
+# but through _cached_source. The generated script also runs `grep` twice at
+# load time (~450ms with the agents), so the cached copy swaps that block for
+# the same check written in bash. If a new fzf changes that block, the swap
+# simply doesn't apply and fzf's original lines run: slower, never broken.
+_fzf_bash_script() {
+    local out old new
+    out=$("$1" --bash) || return
+    old=$(cat <<'EOF'
+complete | command grep -q __fzf_default_completion ||
+  complete | command grep -- '-D$' | command grep -qv _comp_complete_load ||
+  complete -D -F __fzf_default_completion -o default -o bashdefault 2> /dev/null
+EOF
+)
+    new=$(cat <<'EOF'
+# Bash-only version of fzf's grep check (patched in by bashrc _fzf_bash_script):
+# skip if fzf's default completion is set, or another one besides bash-completion's.
+__fzf_specs=$(complete) __fzf_other=
+if [[ $__fzf_specs != *__fzf_default_completion* ]]; then
+  while IFS= read -r __fzf_l; do
+    [[ $__fzf_l == *' -D' && $__fzf_l != *_comp_complete_load* ]] && __fzf_other=1
+  done <<< "$__fzf_specs"
+  [[ -n $__fzf_other ]] ||
+    complete -D -F __fzf_default_completion -o default -o bashdefault 2> /dev/null
+fi
+unset __fzf_specs __fzf_other __fzf_l
+EOF
+)
+    printf '%s\n' "${out/"$old"/"$new"}"
+}
+[[ :$PATH: == *":$HOME/.fzf/bin:"* || ! -d $HOME/.fzf/bin ]] || PATH="$PATH:$HOME/.fzf/bin"
+fzf_bin=$(type -P fzf) && _cached_source fzf "$fzf_bin" _fzf_bash_script "$fzf_bin"
+unset fzf_bin
 export FZF_DEFAULT_COMMAND='rg --files'
 export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
 export FZF_DEFAULT_OPTS='--tmux'
 
-# gpg-agent for SVN
-GPG_TTY=$(tty)
-export GPG_TTY
+# gpg-agent for SVN. Set per call rather than at startup, which would run
+# `tty` (an extra program launch) in every new shell.
+svn() { GPG_TTY=$(tty) command svn "$@"; }
 
 # opencode wraps OSC 52 in a tmux DCS passthrough when $TMUX is set, which
 # forwards clipboard to the outer terminal instead of the tmux paste buffer.
@@ -82,7 +127,7 @@ function remotesend() {
 }
 
 # FOS env
-export USESUDO=$(which sudo)
+export USESUDO=$(command -v sudo)
 [ -f "$HOME/fos_node_env" ] && source $HOME/fos_node_env
 
 # FOS aliases
@@ -281,6 +326,6 @@ function conf-fos-model() {
 
 # Prompt: hostname in the same accent as the tmux bar (orange on the Mac,
 # lavender on the dev server). Set last so it wins over bashrc_osx.
-if [ "$(uname)" = Darwin ]; then host_color='1;38;2;209;154;102'; else host_color='1;38;2;180;190;254'; fi
+if [[ $OSTYPE == darwin* ]]; then host_color='1;38;2;209;154;102'; else host_color='1;38;2;180;190;254'; fi
 PS1="\[\e[${host_color}m\]\h\[\e[m\] \[\e[34m\]\w\[\e[m\] \\\$ "
 unset host_color

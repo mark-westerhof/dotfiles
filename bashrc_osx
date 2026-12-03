@@ -51,7 +51,15 @@ export LSCOLORS=ExFxBxDxCxegedabagacad
 
 alias ll='ls -l'
 
-eval "$(/opt/homebrew/bin/brew shellenv)"
+# Output of `brew shellenv bash`, inlined: every program launch here pays the
+# endpoint agents' exec check (~0.7s for brew when cold). Re-run it and update
+# this block if Homebrew ever moves.
+export HOMEBREW_PREFIX="/opt/homebrew";
+export HOMEBREW_CELLAR="/opt/homebrew/Cellar";
+export HOMEBREW_REPOSITORY="/opt/homebrew";
+export PATH="/opt/homebrew/bin:/opt/homebrew/sbin${PATH+:$PATH}";
+[ -z "${MANPATH-}" ] || { export MANPATH="${MANPATH%"${MANPATH##*[!:]}"}"; export MANPATH=":${MANPATH#"${MANPATH%%[!:]*}"}"; };
+export INFOPATH="/opt/homebrew/share/info:${INFOPATH:-}";
 
 # Ghostty's quick terminal (and any extra window) lands in local tmux,
 # reattaching to an existing session (whatever it was renamed to) before
@@ -62,4 +70,4 @@ if [ "$TERM_PROGRAM" = ghostty ] && [ -z "$TMUX" ]; then
     tmux attach 2>/dev/null || tmux new -s local
 fi
 
-[[ -r "$(brew --prefix)/etc/profile.d/bash_completion.sh" ]] && . $(brew --prefix)/etc/profile.d/bash_completion.sh
+[[ -r "$HOMEBREW_PREFIX/etc/profile.d/bash_completion.sh" ]] && . "$HOMEBREW_PREFIX/etc/profile.d/bash_completion.sh"
