@@ -73,6 +73,18 @@ ln -sf $CHECKOUT_PATH/bin/tmux-agent-state ~/.local/bin/tmux-agent-state
 ln -sf $CHECKOUT_PATH/bin/tmux-agent-tally ~/.local/bin/tmux-agent-tally
 ln -sf $CHECKOUT_PATH/bin/tmux-agent-sessions ~/.local/bin/tmux-agent-sessions
 
+# Two Claude accounts (bin/ca): work in ~/.claude, personal in ~/.claude-personal
+# with settings, skills, plugins and projects shared by symlinks. The limits
+# segment and popup for tmux read ca's cache.
+ln -sf $CHECKOUT_PATH/bin/ca ~/.local/bin/ca
+ln -sf $CHECKOUT_PATH/bin/tmux-claude-limits ~/.local/bin/tmux-claude-limits
+ln -sf $CHECKOUT_PATH/bin/tmux-claude-accounts ~/.local/bin/tmux-claude-accounts
+# Not on the Mac, which has one account: no ~/.claude-personal keeps the
+# segment empty there.
+if [ "$(uname)" != "Darwin" ]; then
+    ~/.local/bin/ca setup
+fi
+
 # relay (phase-by-phase agent harness), from its own checkout when present
 if [ -x ~/build/github/relay/bin/relay ]; then
     ln -sf ~/build/github/relay/bin/relay ~/.local/bin/relay

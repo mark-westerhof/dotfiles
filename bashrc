@@ -92,8 +92,6 @@ alias fgtdev-port='fos-dev conf get ssh_port | awk -F ": " "{print \$2}"'
 alias sshfgt='ssh -p $(fgtdev-port) $(fgtdev-admin)@$(fgtdev-fgt)'
 
 # Development aliases
-alias c='claude'
-alias clauded="claude --dangerously-skip-permissions"
 alias create-fos-tags='git ls-files | grep -E "*\.(c|cpp|h)$" |
 grep -v -E "^linux-|^tools|^cooked|^tests" |
 ctags -R -L -'
@@ -101,6 +99,30 @@ alias gerrit-review-push='git push origin HEAD:refs/for/$(git rev-parse --abbrev
 
 # API keys
 [ -f "$HOME/.api-keys.bash" ] && source $HOME/.api-keys.bash
+
+# Claude on two accounts (bin/ca): work has CLAUDE_CONFIG_DIR unset, personal
+# uses ~/.claude-personal. c picks one with `ca pick` (work until it nears its
+# limit); c @w / @work / @p / @personal forces it. The @ comes first, as
+# claude's own -p rules out a flag.
+unalias c clauded 2>/dev/null
+c() {
+  local acct=''
+  case $1 in
+    @w|@work) acct=work; shift ;;
+    @p|@personal) acct=personal; shift ;;
+  esac
+  if [ -z "$acct" ]; then
+    if command -v ca >/dev/null 2>&1; then acct=$(ca pick -v); else acct=work; fi
+  fi
+  local extra=()
+  [ -f ~/.claude/ftnt-restrictions.json ] && extra=(--settings ~/.claude/ftnt-restrictions.json)
+  if [ "$acct" = personal ]; then
+    CLAUDE_CONFIG_DIR=$HOME/.claude-personal claude "${extra[@]}" "$@"
+  else
+    env -u CLAUDE_CONFIG_DIR claude "${extra[@]}" "$@"
+  fi
+}
+clauded() { c "$@" --dangerously-skip-permissions; }
 
 # Print 256 color map for reference
 function printcolors() {

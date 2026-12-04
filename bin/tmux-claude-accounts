@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Claude accounts popup (prefix u, or a click on the limits segment): both
+# accounts with their 5h and 7d use, resets, plan, the sessions on each, and
+# how fresh the numbers are. Keys: w work · p personal · a auto (ca use),
+# m move the calling pane's session to the other account, r refresh, q close.
+# Usage: tmux-claude-accounts [pane]
+pane=$1
+case $pane in *'#{'*) pane='' ;; esac
+CA=$HOME/.local/bin/ca
+[ -x "$CA" ] || CA=$(command -v ca)
+FG='#abb2bf' DIM='#5c6370' TRACK='#3b4048' YELLOW='#e5c07b' RED='#e06c75'
+I_WORK=$'\xf3\xb0\x83\x96'      # nf-md-briefcase (U+F00D6)
+I_PERSONAL=$'\xf3\xb0\x8b\x9c'  # nf-md-home (U+F02DC)
+BAR=24
+
+ansi() { local h=${1#\#}; printf '\033[38;2;%d;%d;%dm' "$((16#${h:0:2}))" "$((16#${h:2:2}))" "$((16#${h:4:2}))"; }
+R=$'\033[0m' B=$'\033[1m'
+colours=$(tmux show -gv @claude_work \; show -gv @claude_personal 2>/dev/null)
+{ read -r C_WORK; read -r C_PERSONAL; } <<<"$colours"
+C_WORK=${C_WORK:-#56b6c2} C_PERSONAL=${C_PERSONAL:-#c678dd}
+
+now() { date +%s; }
+clock() {
+  [ -n "$1" ] || return 0
+  if [ $(($1 - $(now))) -lt 72000 ]; then date -d "@$1" +%H:%M; else date -d "@$1" '+%a %H:%M'; fi
+}
+span() {
+  local d=$1
+  [ "$d" -lt 0 ] && d=0
+  if [ "$d" -lt 3600 ]; then echo "$((d / 60))m"
+  elif [ "$d" -lt 86400 ]; then echo "$((d / 3600))h $((d % 3600 / 60))m"
+  else echo "$((d / 86400))d $((d % 86400 / 3600))h"; fi
+}
+
+# "Team seat", "Max 5x", … from the login's own fields (no token read).
+plan() {
+  local dir=$HOME/.claude f
+  [ "$1" = personal ] && dir=$HOME/.claude-personal
+  f=$dir/.credentials.json
+  [ -f "$f" ] || { echo "not logged in · ca login $1"; return; }
+  jq -r '.claudeAiOauth | (.rateLimitTier // "") as $t | (.subscriptionType // "") as $s
+    | if $s == "team" then "Team seat"
+      elif $s == "enterprise" then "Enterprise seat"
+      elif ($t | test("max_20x")) then "Max 20x"
+      elif ($t | test("max_5x")) or $s == "max" then "Max 5x"
+      elif $s == "pro" then "Pro"
+      elif $s != "" then $s else "Claude" end' "$f" 2>/dev/null
+}
+
+# Sessions whose panes carry @agent_account=$1: "dotfiles · fortiagent ×2 · relay nightly".
+sessions() {
+  tmux list-panes -a -F '#{@agent_account}	#{@agent_kind}	#{session_name}' 2>/dev/null |
+    awk -F '\t' -v a="$1" '
+      $1 == a && $2 != "" {
+        n = ($2 == "relay" || $2 == "bugdesk") ? $2 " " $3 : $3
+        if (!(n in c)) order[k++] = n
+        c[n]++
+      }
+      END {
+        for (i = 0; i < k; i++) { n = order[i]; s = s (i ? " · " : "") n (c[n] > 1 ? " ×" c[n] : "") }
+        print (k ? s : "none")
+      }'
+}
+
+meter() {
+  local pct=$1 colour=$2 filled
+  filled=$(( (pct * BAR + 50) / 100 ))
+  [ "$filled" -gt "$BAR" ] && filled=$BAR
+  printf '%s%s%s%s%s' "$(ansi "$colour")" "$(printf '%*s' "$filled" '' | sed 's/ /━/g')" \
+    "$(ansi "$TRACK")" "$(printf '%*s' $((BAR - filled)) '' | sed 's/ /━/g')" "$R"
+}
+
+render() {
+  local st a
+  st=$("$CA" state 2>/dev/null) || { echo "ca state failed"; return; }
+  local mode pick warn s5 s7 psetup
+  IFS=$'\x1f' read -r mode pick warn s5 s7 psetup <<<"$(jq -r '[.mode, .pick, .warn, .switch5, .switch7, .personal_setup] | map(tostring) | join("\u001f")' <<<"$st")"
+  printf '\033[H\033[2J\n'
+  for a in work personal; do
+    local colour=$C_WORK icon=$I_WORK
+    [ "$a" = personal ] && colour=$C_PERSONAL icon=$I_PERSONAL
+    local limited back up src expired note
+    IFS=$'\x1f' read -r limited back up src expired <<<"$(jq -r --arg a "$a" '.[$a] | [.limited, (.back // ""), (.updated_at // ""), (.source // ""), .token_expired] | map(tostring) | join("\u001f")' <<<"$st")"
+    if [ "$a" = personal ] && [ "$psetup" != true ]; then
+      printf '  %s%s %s%s  %snot set up · ca setup, then ca login personal%s\n\n' "$(ansi "$colour")" "$icon" "$B$a" "$R" "$(ansi "$DIM")" "$R"
+      continue
+    fi
+    if [ "$limited" = true ]; then note="$(ansi "$RED")limited${back:+ · back $(clock "$back")}"
+    elif [ "$pick" = "$a" ]; then note="$(ansi "$colour")default for new sessions"
+    elif [ "$mode" = auto ] && [ "$a" = personal ]; then note="$(ansi "$DIM")takes over at $s5%"
+    elif [ "$mode" = auto ]; then note="$(ansi "$DIM")new sessions back here${back:+ at $(clock "$back")}"
+    else note="$(ansi "$DIM")unused while mode is $mode"; fi
+    printf '  %s%s %s%s %s· %s%s   %s%s\n' "$(ansi "$colour")" "$icon" "$B" "$a" "$R$(ansi "$DIM")" "$(plan "$a")" "$R" "$note" "$R"
+    jq -r --arg a "$a" '.[$a] as $x | ["five_hour", "seven_day"][] as $k
+      | [(if $k == "five_hour" then "5h" else "7d" end), ($x[$k].pct | floor), ($x[$k].resets_at // "")] | map(tostring) | join("\u001f")' <<<"$st" |
+    while IFS=$'\x1f' read -r k pct r; do
+      local c=$colour
+      [ "$pct" -ge "$warn" ] && c=$YELLOW
+      [ "$pct" -ge 100 ] && c=$RED
+      printf '    %s%s%s  %s  %s%3s%%%s' "$(ansi "$DIM")" "$k" "$R" "$(meter "$pct" "$c")" "$(ansi "$c")" "$pct" "$R"
+      if [ -n "$r" ]; then
+        printf '  %sresets %s%s' "$(ansi "$FG")" "$(clock "$r")" "$R"
+        [ "$k" = 5h ] && printf '%s · in %s%s' "$(ansi "$DIM")" "$(span $((r - $(now))))" "$R"
+      fi
+      printf '\n'
+    done
+    case $src in statusline) src='live session' ;; poll) src='usage poll' ;; hook) src='limit message' ;; esac
+    local age='never'
+    [ -n "$up" ] && age="$(span $(( $(now) - up ))) ago"
+    [ -n "$up" ] && [ $(( $(now) - up )) -lt 60 ] && age="$(( $(now) - up ))s ago"
+    printf '    %ssessions%s %s   %supdated %s%s%s%s\n\n' "$(ansi "$DIM")" "$R" "$(sessions "$a")" \
+      "$(ansi "$DIM")" "$age" "${src:+ · $src}" "$([ "$expired" = true ] && echo ' · token expired')" "$R"
+  done
+  case $mode in
+    auto) printf '  %sauto%s %s· new sessions start on work until %s%% (5h) or %s%% (7d), then personal · back to work when it resets%s\n' \
+            "$B" "$R" "$(ansi "$DIM")" "$s5" "$s7" "$R" ;;
+    *) printf '  %s%s%s %s· every new session starts on %s · a for auto%s\n' "$B" "$mode" "$R" "$(ansi "$DIM")" "$mode" "$R" ;;
+  esac
+  local k=$(ansi "$FG") d=$(ansi "$DIM")
+  printf '\n  %sw%s work  %sp%s personal  %sa%s auto  %sm%s move this session  %sr%s refresh  %sq%s close%s' \
+    "$k" "$d" "$k" "$d" "$k" "$d" "$k" "$d" "$k" "$d" "$k" "$d" "$R"
+}
+
+printf '\033[?25l'
+trap 'printf "\033[?25h"' EXIT
+while :; do
+  render
+  key=''
+  IFS= read -rsn1 -t 5 key
+  case $key in
+    w) "$CA" use work >/dev/null 2>&1; tmux refresh-client -S 2>/dev/null ;;
+    p) "$CA" use personal >/dev/null 2>&1; tmux refresh-client -S 2>/dev/null ;;
+    a) "$CA" use auto >/dev/null 2>&1; tmux refresh-client -S 2>/dev/null ;;
+    r) printf '\033[H\033[2J\n  refreshing…'; "$CA" poll >/dev/null 2>&1 ;;
+    m)
+      [ -n "$pane" ] || continue
+      # Run after the popup closes, so the move's messages show and its keys land.
+      tmux run-shell -b "'$CA' move '$pane'"
+      exit 0 ;;
+    q|$'\e') exit 0 ;;
+  esac
+done

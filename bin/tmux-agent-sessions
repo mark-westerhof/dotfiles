@@ -3,9 +3,10 @@
 # whose agent waits for input on top (longest wait first), and a live preview
 # of that agent's pane. Opened by `prefix s` and by clicking the waiting pill.
 # Usage: tmux-agent-sessions [client]
-#   enter switch · ctrl-y approve · ctrl-w waiting only · ctrl-x kill · ctrl-r refresh
+#   enter switch · ctrl-y approve · ctrl-o move to the other Claude account ·
+#   ctrl-w waiting only · ctrl-x kill · ctrl-r refresh
 # fzf calls back into this script with: list [--waiting] | preview <session> |
-#   approve <session> | kill <session> <client> | header | toggle
+#   approve <session> | move <session> | kill <session> <client> | header | toggle
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 TAB=$(printf '\t')
 US=$(printf '\037')   # pane line separator: tmux escapes it in formats, but read keeps empty fields, unlike tabs
@@ -26,29 +27,32 @@ ansi() { local h=${1#\#}; printf '\033[38;2;%d;%d;%dm' "$((16#${h:0:2}))" "$((16
 
 load_colours() {
   local c
-  c=$(tmux show -gv @agent_waiting \; show -gv @agent_working \; show -gv @agent_done \; show -gv @host_accent 2>/dev/null)
-  { read -r C_WAITING; read -r C_WORKING; read -r C_DONE; read -r ACCENT; } <<<"$c"
+  c=$(tmux show -gv @agent_waiting \; show -gv @agent_working \; show -gv @agent_done \; show -gv @host_accent \; \
+    show -gv @claude_work \; show -gv @claude_personal 2>/dev/null)
+  { read -r C_WAITING; read -r C_WORKING; read -r C_DONE; read -r ACCENT; read -r C_WORK; read -r C_PERSONAL; } <<<"$c"
   C_WAITING=${C_WAITING:-#d19a66} C_WORKING=${C_WORKING:-#61afef} C_DONE=${C_DONE:-#98c379} ACCENT=${ACCENT:-#61afef}
+  C_WORK=${C_WORK:-#56b6c2} C_PERSONAL=${C_PERSONAL:-#c678dd}
 }
 
 # All panes, one per line: session, pane, kind, state, since, command,
-# window index, window name, active pane of the active window, message, orchestrator pid.
+# window index, window name, active pane of the active window, message, orchestrator pid,
+# Claude account (work|personal).
 # An agent pane back at a plain shell (agent killed without SessionEnd) reads as no agent.
 # relay and Bug Desk report from outside their pane, which is usually at a shell,
 # so their recorded pid decides instead: dead while working reads as waiting
 # ("exited unexpectedly"), dead while waiting stays waiting, dead otherwise is no agent.
 panes() {
-  tmux list-panes "$@" -F "#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}$TAB#{@agent_pid}" 2>/dev/null |
+  tmux list-panes "$@" -F "#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}$TAB#{@agent_pid}$TAB#{@agent_account}" 2>/dev/null |
     awk -F '\t' -v OFS="$US" '
       function alive(pid) { return pid !~ /^[0-9]+$/ || system("kill -0 " pid " 2>/dev/null") == 0 }
       $3 == "relay" || $3 == "bugdesk" {
         if ($11 != "" && !alive($11)) {
           if ($4 == "working") { $4 = "waiting"; $10 = "exited unexpectedly" }
-          else if ($4 != "waiting") { $3 = ""; $4 = "" }
+          else if ($4 != "waiting") { $3 = ""; $4 = ""; $12 = "" }
         }
         $1 = $1; print; next
       }
-      $6 ~ /^-?(bash|zsh|sh|fish|login)$/ { $3 = ""; $4 = "" }
+      $6 ~ /^-?(bash|zsh|sh|fish|login)$/ { $3 = ""; $4 = ""; $12 = "" }
       { $1 = $1; print }'
 }
 
@@ -79,13 +83,14 @@ cmd_list() {
     -v dim="$(ansi "$DIM")" -v rst=$'\033[0m' \
     -v i0="$I_WAITING" -v i1="$I_WORKING" -v i2="$I_DONE" -v i3="$I_IDLE" \
     -v lclaude="$I_CLAUDE" -v lcodex="$I_CODEX" -v lopencode="$I_OPENCODE" \
-    -v lrelay="$I_RELAY" -v lbugdesk="$I_BUGDESK" "$AWK_LIB"'
-    BEGIN { col[0] = c0; col[1] = c1; col[2] = c2; col[3] = c3; icon[0] = i0; icon[1] = i1; icon[2] = i2; icon[3] = i3
+    -v lrelay="$I_RELAY" -v lbugdesk="$I_BUGDESK" \
+    -v cwork="$(ansi "$C_WORK")" -v cpersonal="$(ansi "$C_PERSONAL")" "$AWK_LIB"'
+    BEGIN { acol["work"] = cwork; acol["personal"] = cpersonal; col[0] = c0; col[1] = c1; col[2] = c2; col[3] = c3; icon[0] = i0; icon[1] = i1; icon[2] = i2; icon[3] = i3
             logo["claude"] = lclaude; logo["codex"] = lcodex; logo["opencode"] = lopencode
             logo["relay"] = lrelay; logo["bugdesk"] = lbugdesk }
     {
       s = $1
-      if (!(s in best)) { order[n++] = s; best[s] = 4; agents[s] = 0; logos[s] = "" }
+      if (!(s in best)) { order[n++] = s; best[s] = 4; agents[s] = 0; logos[s] = ""; accts[s] = "" }
       r = rank($3, $4)
       if (r == 4) next
       if (r < best[s] || (r == best[s] && $5 < since[s])) { best[s] = r; since[s] = $5 }
@@ -93,6 +98,9 @@ cmd_list() {
       logos[s] = logos[s] col[r] lg rst " "
       agents[s]++
       if (agents[s] > maxagents) maxagents = agents[s]
+      # Claude accounts in the session, each once: "work", "work personal".
+      if ($12 != "" && index(" " accts[s] " ", " " $12 " ") == 0) accts[s] = accts[s] (accts[s] == "" ? "" : " ") $12
+      if (length(accts[s]) > aw) aw = length(accts[s])
     }
     END {
       for (k = 0; k < n; k++) if (length(order[k]) > w) w = length(order[k])
@@ -107,8 +115,15 @@ cmd_list() {
         lpad = sprintf("%" (2 * (maxagents - agents[s]) + 1) "s", "")
         ic = (r < 4) ? col[r] icon[r] rst : " "
         a = (r < 4) ? dim age(since[s]) rst : ""
+        # Account tags in their colours, padded so the ages line up.
+        tag = ""
+        if (aw) {
+          m = split(accts[s], al, " ")
+          for (j = 1; j <= m; j++) tag = tag (j > 1 ? " " : "") acol[al[j]] al[j] rst
+          tag = tag sprintf("%" (aw - length(accts[s]) + 2) "s", "")
+        }
         key = (r == 0) ? sprintf("%015d", since[s]) : s
-        printf "%d\t%s\t%s\t%s  %s%s%s%s%s\n", r, key, s, ic, name, pad, logos[s], lpad, a
+        printf "%d\t%s\t%s\t%s  %s%s%s%s%s%s\n", r, key, s, ic, name, pad, logos[s], lpad, tag, a
       }
     }' | sort -t "$TAB" -k1,1n -k2,2 | cut -f3-
 }
@@ -125,11 +140,11 @@ target_pane() {
 }
 
 cmd_preview() {
-  local s=$1 line pane kind state since win wname msg colour icon lines out
+  local s=$1 line pane kind state since win wname msg acct colour icon lines out
   load_colours
   line=$(target_pane "$s")
   [ -n "$line" ] || { echo "no session $s"; return; }
-  IFS="$US" read -r _ pane kind state since _ win wname _ msg _ <<<"$line"
+  IFS="$US" read -r _ pane kind state since _ win wname _ msg _ acct <<<"$line"
   case $state in
     waiting) colour=$C_WAITING ;; working) colour=$C_WORKING ;; done) colour=$C_DONE ;; *) colour=$DIM ;;
   esac
@@ -143,6 +158,10 @@ cmd_preview() {
   if [ -n "$kind" ]; then
     hdr+="  $(ansi "$colour")${state:-idle}"
     [ -n "$since" ] && hdr+=" $(awk -v now="$(date +%s)" -v s="$since" "$AWK_LIB"' BEGIN { print age(s) }')"
+    case $acct in
+      work) hdr+=" $(ansi "$C_WORK")work" ;;
+      personal) hdr+=" $(ansi "$C_PERSONAL")personal" ;;
+    esac
     [ -n "$msg" ] && hdr+="$(ansi "$DIM") · $msg"
   fi
   printf '%s\033[0m\n' "$hdr"
@@ -172,6 +191,23 @@ cmd_approve() {
     refresh-client -S >/dev/null 2>&1
 }
 
+# Continue the session's Claude conversation on the other account (bin/ca move):
+# its most urgent agent if that is Claude, else its first Claude pane.
+cmd_move() {
+  local line pane kind
+  line=$(target_pane "$1")
+  IFS="$US" read -r _ pane kind _ <<<"$line"
+  if [ "$kind" != claude ]; then
+    pane=$(panes -s -t "=$1" | awk -F "$US" '$3 == "claude" { print $2; exit }')
+  fi
+  if [ -z "$pane" ]; then
+    tmux display-message -d 3000 "no Claude session in $1"
+    return 0
+  fi
+  # In the background: the move waits for Claude to exit, and fzf shouldn't.
+  tmux run-shell -b "'$HOME/.local/bin/ca' move '$pane'"
+}
+
 cmd_kill() {
   local s=$1 client=$2 current
   if [ -n "$client" ]; then
@@ -188,7 +224,7 @@ cmd_header() {
   local counts w k d
   counts=$(panes -a | awk -F "$US" '$3 != "" { c[$4]++ } END { print c["waiting"] + 0, c["working"] + 0, c["done"] + 0 }')
   read -r w k d <<<"$counts"
-  printf '%s%s %d waiting  %s%s %d working  %s%s %d done\n%senter switch · ^y approve · ^w waiting only · ^x kill · ^r refresh · esc close\033[0m' \
+  printf '%s%s %d waiting  %s%s %d working  %s%s %d done\n%senter switch · ^y approve · ^o other account · ^w waiting only · ^x kill · ^r refresh · esc close\033[0m' \
     "$(ansi "$C_WAITING")" "$I_WAITING" "$w" "$(ansi "$C_WORKING")" "$I_WORKING" "$k" \
     "$(ansi "$C_DONE")" "$I_DONE" "$d" "$(ansi "$DIM")"
 }
@@ -213,6 +249,7 @@ main() {
     --preview "'$self' preview {1}" --preview-window right,50%,border-left,nowrap,~2 \
     --bind "load:transform-header('$self' header)" \
     --bind "ctrl-y:execute-silent('$self' approve {1})+reload('$self' list)+refresh-preview" \
+    --bind "ctrl-o:execute-silent('$self' move {1})+reload(sleep 1; '$self' list)+refresh-preview" \
     --bind "ctrl-w:transform('$self' toggle)" \
     --bind "ctrl-x:execute-silent('$self' kill {1} '$client')+reload('$self' list)" \
     --bind "ctrl-r:reload('$self' list)+refresh-preview" \
@@ -231,6 +268,7 @@ case $1 in
   list) shift; cmd_list "$@" ;;
   preview) cmd_preview "$2" ;;
   approve) cmd_approve "$2" ;;
+  move) cmd_move "$2" ;;
   kill) cmd_kill "$2" "$3" ;;
   header) cmd_header ;;
   toggle) cmd_toggle ;;

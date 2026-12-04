@@ -63,6 +63,25 @@
         ]
       }
     ],
+    "StopFailure": [
+      {
+        "matcher": "rate_limit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/ca record stop-failure"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/tmux-agent-state claude waiting 'stopped · API error'"
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "hooks": [

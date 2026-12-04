@@ -6,7 +6,10 @@
 #   @agent_state   idle|working|waiting|done
 #   @agent_since   epoch seconds of the last state change
 #   @agent_msg     "Tool · argument" of the last tool call
-#   @agent_session the agent's session id (Codex and opencode, to find the pane again)
+#   @agent_session the agent's session id (Codex and opencode, to find the pane
+#                  again; Claude, so `ca move` can resume it on the other account)
+#   @agent_account work|personal: the Claude account (bin/ca). $TMUX_AGENT_ACCOUNT
+#                  when set (empty unsets it), else for claude from CLAUDE_CONFIG_DIR
 #   @agent_pid     $TMUX_AGENT_PID: the orchestrator process (relay, bugdesk), so
 #                  the readers can tell a run that died from one that is still on
 # Usage: tmux-agent-state <kind> <idle|working|waiting|done|clear> [msg]
@@ -70,7 +73,8 @@ fi
 if [ "$state" = clear ]; then
   tmux set -pu -t "$pane" @agent_kind \; set -pu -t "$pane" @agent_state \; \
     set -pu -t "$pane" @agent_since \; set -pu -t "$pane" @agent_msg \; \
-    set -pu -t "$pane" @agent_session \; set -pu -t "$pane" @agent_pid \; refresh-client -S >/dev/null 2>&1
+    set -pu -t "$pane" @agent_session \; set -pu -t "$pane" @agent_pid \; \
+    set -pu -t "$pane" @agent_account \; refresh-client -S >/dev/null 2>&1
   exit 0
 fi
 
@@ -78,7 +82,19 @@ old=$(tmux display -p -t "$pane" '#{@agent_state}' 2>/dev/null)
 set -- set -p -t "$pane" @agent_kind "$kind" \; set -p -t "$pane" @agent_state "$state"
 [ "$old" != "$state" ] && set -- "$@" \; set -p -t "$pane" @agent_since "$(date +%s)"
 [ -n "$msg" ] && set -- "$@" \; set -p -t "$pane" @agent_msg "$msg"
-[ -n "$shared" ] && [ -n "$session" ] && set -- "$@" \; set -p -t "$pane" @agent_session "$session"
+[ -n "$session" ] && { [ -n "$shared" ] || [ "$kind" = claude ]; } && set -- "$@" \; set -p -t "$pane" @agent_session "$session"
+# The Claude account: work means CLAUDE_CONFIG_DIR unset (see bin/ca).
+account=''
+if [ -n "${TMUX_AGENT_ACCOUNT+x}" ]; then
+  account=${TMUX_AGENT_ACCOUNT:--}
+elif [ "$kind" = claude ]; then
+  case ${CLAUDE_CONFIG_DIR%/} in "$HOME/.claude-personal") account=personal ;; *) account=work ;; esac
+fi
+case $account in
+  '') ;;
+  -) set -- "$@" \; set -pu -t "$pane" @agent_account ;;
+  *) set -- "$@" \; set -p -t "$pane" @agent_account "$account" ;;
+esac
 if [ -n "$TMUX_AGENT_PID" ]; then
   set -- "$@" \; set -p -t "$pane" @agent_pid "$TMUX_AGENT_PID"
 else

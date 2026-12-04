@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Claude limits segment for the right of the tmux bar ("quiet until it matters"),
+# from the cache bin/ca keeps:
+#   all good      a dim icon of the account new sessions go to
+#   warn          work 91% → personal at 95%          (yellow, at WARN)
+#   switched      [ on personal 12%] work back 17:00  (pill: auto moved new sessions)
+#   both limited  both limited · work 17:00           (red)
+# Prints nothing without ~/.claude-personal (one account, as on the Mac).
+# The segment is a range=user|limits, so clicking it opens tmux-claude-accounts.
+[ -d "$HOME/.claude-personal" ] || exit 0
+CA=$HOME/.local/bin/ca
+[ -x "$CA" ] || exit 0
+DIM='#5c6370' BG='#282c34' YELLOW='#e5c07b' RED='#e06c75'
+I_WORK=$'\xf3\xb0\x83\x96'      # nf-md-briefcase (U+F00D6)
+I_PERSONAL=$'\xf3\xb0\x8b\x9c'  # nf-md-home (U+F02DC)
+I_WAIT=$'\xf3\xb0\x94\x9f'      # nf-md-timer_sand (U+F051F)
+LEFT=$'\xee\x82\xb6' RIGHT=$'\xee\x82\xb4'   # powerline round caps (U+E0B6, U+E0B4)
+
+# Fresh numbers when no session has reported for 5 minutes, in the background:
+# the bar never waits on the network.
+(setsid "$CA" poll --if-stale >/dev/null 2>&1 &)
+
+colours=$(tmux show -gv @claude_work \; show -gv @claude_personal 2>/dev/null)
+{ read -r C_WORK; read -r C_PERSONAL; } <<<"$colours"
+C_WORK=${C_WORK:-#56b6c2} C_PERSONAL=${C_PERSONAL:-#c678dd}
+
+st=$("$CA" state 2>/dev/null) || exit 0
+IFS=$'\x1f' read -r pick mode why both wback ppct pback <<<"$(jq -r '[
+  .pick, .mode, .why, .both,
+  (.work.back // ""),
+  ([.personal.five_hour.pct, .personal.seven_day.pct] | max | floor), (.personal.back // "")
+] | map(tostring) | join("\u001f")' <<<"$st")"
+
+clock() {
+  [ -n "$1" ] || return 0
+  if [ $(($1 - $(date +%s))) -lt 72000 ]; then date -d "@$1" +%H:%M; else date -d "@$1" '+%a %H:%M'; fi
+}
+icon() { [ "$1" = personal ] && printf '%s' "$I_PERSONAL" || printf '%s' "$I_WORK"; }
+colour() { [ "$1" = personal ] && printf '%s' "$C_PERSONAL" || printf '%s' "$C_WORK"; }
+
+out=''
+if [ "$both" = true ]; then
+  # The one back first, which is where new sessions go.
+  first=$pick back=$wback
+  [ "$pick" = personal ] && back=$pback
+  out="#[fg=$RED]$I_WAIT both limited · $first $(clock "$back") "
+elif [ "$mode" = auto ] && [ "$pick" = personal ]; then
+  out="#[fg=$C_PERSONAL]$LEFT#[bg=$C_PERSONAL,fg=$BG,bold] $I_PERSONAL on personal $ppct% #[bg=default,fg=$C_PERSONAL]$RIGHT#[nobold]"
+  [ -n "$wback" ] && out+=" #[fg=$DIM]work back $(clock "$wback")"
+  out+=' '
+else
+  # The account new sessions go to; warn on it from WARN.
+  IFS=$'\x1f' read -r pct win at warn limited back <<<"$(jq -r --arg a "$pick" '[(.[$a].tight.pct | floor), .[$a].tight.win, .[$a].tight.at, .warn, .[$a].limited, (.[$a].back // "")] | map(tostring) | join("\u001f")' <<<"$st")"
+  if [ "$limited" = true ]; then
+    # Held on a limited account by `ca use`.
+    out="#[fg=$RED]$(icon "$pick") $pick limited${back:+ · back $(clock "$back")} "
+  elif [ "$pct" -ge "$warn" ]; then
+    label="$pick $([ "$win" = 7d ] && echo '7d ')$pct%"
+    if [ "$mode" = auto ] && [ "$pick" = work ] && [ "$why" = ok ]; then
+      label+=" → personal at $at%"
+    fi
+    out="#[fg=$YELLOW]$(icon "$pick") $label "
+  else
+    out="#[fg=$DIM]$(icon "$pick") "
+  fi
+fi
+printf '#[range=user|limits]%s#[norange]#[fg=%s]│ ' "$out" "$DIM"

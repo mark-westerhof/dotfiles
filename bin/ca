@@ -1,0 +1,655 @@
+#!/usr/bin/env bash
+# ca: two Claude accounts, one config dir each, picked per process.
+#   work      CLAUDE_CONFIG_DIR unset (~/.claude + ~/.claude.json)
+#   personal  CLAUDE_CONFIG_DIR=~/.claude-personal
+# Never set CLAUDE_CONFIG_DIR=~/.claude: that moves the global config to
+# ~/.claude/.claude.json. Work means unset.
+#
+# Usage:
+#   ca [status]                    both accounts: login, plan, 5h/7d use, resets, mode
+#   ca use work|personal|auto      where new sessions go (default auto)
+#   ca pick [-v]                   the account for a new session (-v: say why on stderr)
+#   ca setup                       create ~/.claude-personal and its shared symlinks, then sync
+#   ca sync                        copy MCP servers and trusted projects to personal
+#   ca login work|personal         claude auth login for that account
+#   ca record statusline           (statusline JSON on stdin) cache the limits it carries
+#   ca record stop-failure         (StopFailure hook JSON on stdin) mark the account limited
+#   ca poll [--if-stale]           ask the usage endpoint for both accounts
+#   ca move <pane> [account] [--continue] [client]
+#                                  continue a pane's Claude conversation on the other account
+#                                  (--continue: and send "continue", for a turn a limit cut off)
+#   ca menu <pane> [client] [--limit]
+#                                  the tmux menu for a pane (prefix A; opened by itself at a limit)
+#   ca state                       the JSON the tmux segment and popup read
+#
+# Cache: ~/.cache/claude-accounts/<acct>.json
+#   {five_hour:{pct,resets_at}, seven_day:{pct,resets_at},
+#    limited:{until,window,text,at}|null, updated_at, source, token_expired}
+# Times are epoch seconds.
+
+PDIR=$HOME/.claude-personal
+CFG=$HOME/.config/claude-accounts
+CACHE=$HOME/.cache/claude-accounts
+WARN=85 SWITCH_5H=95 SWITCH_7D=90
+[ -f "$CFG/config" ] && . "$CFG/config"
+SHARED='settings.json CLAUDE.md skills commands agents plugins projects plans file-history todos history.jsonl ftnt-restrictions.json'
+USAGE_URL=https://api.anthropic.com/api/oauth/usage
+
+die() { printf 'ca: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+now() { date +%s; }
+
+acct_dir() { case $1 in work) echo "$HOME/.claude" ;; personal) echo "$PDIR" ;; esac; }
+other() { [ "$1" = personal ] && echo work || echo personal; }
+valid_acct() { case $1 in work|personal) return 0 ;; *) return 1 ;; esac; }
+
+# The account this process belongs to, from CLAUDE_CONFIG_DIR.
+env_acct() {
+  local d=${CLAUDE_CONFIG_DIR%/}
+  if [ -n "$d" ] && { [ "$d" = "$PDIR" ] || [ "$(readlink -f "$d" 2>/dev/null)" = "$(readlink -f "$PDIR" 2>/dev/null)" ]; }; then
+    echo personal
+  else
+    echo work
+  fi
+}
+
+# Run a command as an account.
+run_as() {
+  local a=$1; shift
+  if [ "$a" = personal ]; then CLAUDE_CONFIG_DIR=$PDIR "$@"; else env -u CLAUDE_CONFIG_DIR "$@"; fi
+}
+
+mode() {
+  local m
+  m=$(cat "$CFG/mode" 2>/dev/null)
+  case $m in work|personal|auto) echo "$m" ;; *) echo auto ;; esac
+}
+
+# "17:00" today or within the next 20 hours, else "Mon 09:00".
+clock() {
+  local t=$1 n
+  [ -n "$t" ] && [ "$t" != null ] || return 0
+  n=$(now)
+  if [ $((t - n)) -lt 72000 ]; then date -d "@$t" +%H:%M 2>/dev/null || date -r "$t" +%H:%M
+  else date -d "@$t" '+%a %H:%M' 2>/dev/null || date -r "$t" '+%a %H:%M'; fi
+}
+# "1h 12m", "6m", "2d 3h"
+span() {
+  local d=$1
+  [ "$d" -lt 0 ] && d=0
+  if [ "$d" -lt 3600 ]; then echo "$((d / 60))m"
+  elif [ "$d" -lt 86400 ]; then echo "$((d / 3600))h $((d % 3600 / 60))m"
+  else echo "$((d / 86400))d $((d % 86400 / 3600))h"; fi
+}
+ago() {
+  local t=$1
+  [ -n "$t" ] && [ "$t" != null ] || { echo never; return; }
+  local d=$(( $(now) - t ))
+  if [ "$d" -lt 60 ]; then echo "${d}s ago"; else echo "$(span "$d") ago"; fi
+}
+
+# --- cache -------------------------------------------------------------------
+
+# Read-modify-write one account's cache with a jq filter (args after the filter
+# go to jq). Atomic (tmp + mv), serialised with flock where there is one.
+cache_update() {
+  local a=$1 filter=$2; shift 2
+  local f=$CACHE/$a.json
+  mkdir -p "$CACHE"
+  (
+    have flock && flock -w 5 9
+    local cur tmp
+    cur=$(cat "$f" 2>/dev/null)
+    [ -n "$cur" ] || cur='{}'
+    tmp=$f.tmp.$$
+    jq --argjson now "$(now)" "$@" "$filter" <<<"$cur" >"$tmp" 2>/dev/null && [ -s "$tmp" ] && mv -f "$tmp" "$f"
+    rm -f "$tmp"
+  ) 9>"$CACHE/$a.lock"
+}
+
+# A newer reading of a window under 100% means the account works again:
+# drop a limit recorded more than a minute before it.
+CLEAR_LIMIT='
+  if .limited != null and (
+       (.limited.until // 0) <= $now
+       or (((.limited.window // "five_hour") as $w | .[$w].pct // 100) < 100 and (.limited.at // 0) < $now - 60)
+     ) then .limited = null else . end'
+
+# The combined state of both accounts, and the pick, as JSON.
+state_json() {
+  local plogin=false psetup=false
+  [ -d "$PDIR" ] && psetup=true
+  [ -f "$PDIR/.credentials.json" ] && plogin=true
+  jq -n --argjson now "$(now)" --arg mode "$(mode)" \
+    --argjson warn "$WARN" --argjson s5 "$SWITCH_5H" --argjson s7 "$SWITCH_7D" \
+    --argjson psetup "$psetup" --argjson plogin "$plogin" \
+    --slurpfile w <(cat "$CACHE/work.json" 2>/dev/null) \
+    --slurpfile p <(cat "$CACHE/personal.json" 2>/dev/null) '
+    # A window whose reset has passed counts as 0%.
+    def win($c; $k): ($c[$k] // {}) as $x
+      | if $x.pct == null then {pct: 0, resets_at: null}
+        elif $x.resets_at == null or $x.resets_at > $now then {pct: $x.pct, resets_at: $x.resets_at}
+        else {pct: 0, resets_at: null} end;
+    def acct($c; $name; $ok):
+      win($c; "five_hour") as $f | win($c; "seven_day") as $s
+      | (($c.limited // null) | if . != null and (.until // 0) > $now then . else null end) as $lim
+      | ($lim != null or $f.pct >= 100 or $s.pct >= 100) as $limited
+      | ($f.pct >= $s5 or $s.pct >= $s7) as $over
+      | {name: $name, ok: $ok, five_hour: $f, seven_day: $s, limited: $limited, limit: $lim, over: $over,
+         back: (if $limited then
+                  [ ($lim.until // empty),
+                    (if $f.pct >= 100 then $f.resets_at // empty else empty end),
+                    (if $s.pct >= 100 then $s.resets_at // empty else empty end) ] | max
+                elif $over then
+                  [ (if $f.pct >= $s5 then $f.resets_at // empty else empty end),
+                    (if $s.pct >= $s7 then $s.resets_at // empty else empty end) ] | max
+                else null end),
+         tight: (if ($s.pct / $s7) > ($f.pct / $s5) then {win: "7d", pct: $s.pct, at: $s7}
+                 else {win: "5h", pct: $f.pct, at: $s5} end),
+         updated_at: $c.updated_at, source: $c.source, token_expired: ($c.token_expired // false)};
+    acct($w[0] // {}; "work"; true) as $W
+    | acct($p[0] // {}; "personal"; $plogin) as $P
+    | (if $mode != "auto" then {pick: $mode, why: "mode"}
+       elif ($W.limited or $W.over) | not then {pick: "work", why: "ok"}
+       elif ($P.ok | not) then {pick: "work", why: "no-personal"}
+       elif ($P.limited | not) then {pick: "personal", why: "work"}
+       elif ($W.limited | not) then {pick: "work", why: "personal-limited"}
+       elif ($W.back // 1e12) <= ($P.back // 1e12) then {pick: "work", why: "both"}
+       else {pick: "personal", why: "both"} end) as $k
+    | {now: $now, mode: $mode, warn: $warn, switch5: $s5, switch7: $s7, personal_setup: $psetup,
+       both: ($W.limited and $P.limited and $P.ok), work: $W, personal: $P} + $k'
+}
+
+# --- subcommands -------------------------------------------------------------
+
+cmd_pick() {
+  local st pick why
+  st=$(state_json) || { echo work; return; }
+  read -r pick why < <(jq -r '"\(.pick) \(.why)"' <<<"$st")
+  echo "$pick"
+  [ "$1" = -v ] || return 0
+  case $why in
+    work|both)
+      local what back
+      IFS=$'\x1f' read -r what back < <(jq -r '.work | [
+          (if .limited then "limited" else "\(.tight.pct | floor)%" + (if .tight.win == "7d" then " (7d)" else "" end) end),
+          (.back // "")] | join("\u001f")' <<<"$st")
+      printf '→ %s: work %s%s\n' "$pick" "$what" "${back:+, back $(clock "$back")}" >&2 ;;
+  esac
+}
+
+cmd_use() {
+  case $1 in work|personal|auto) ;; *) die "usage: ca use work|personal|auto" ;; esac
+  mkdir -p "$CFG"
+  echo "$1" >"$CFG/mode"
+  [ "$1" = personal ] && [ ! -f "$PDIR/.credentials.json" ] && echo "ca: personal has no login yet: run ca login personal" >&2
+  echo "new sessions: $1$( [ "$1" = auto ] && echo " (now $(cmd_pick))")"
+  have tmux && [ -n "$TMUX" ] && tmux refresh-client -S 2>/dev/null
+  return 0
+}
+
+cmd_setup() {
+  mkdir -p "$PDIR" "$CFG" "$CACHE"
+  chmod 700 "$PDIR"
+  [ -f "$CFG/config" ] || printf 'WARN=%s\nSWITCH_5H=%s\nSWITCH_7D=%s\n' "$WARN" "$SWITCH_5H" "$SWITCH_7D" >"$CFG/config"
+  local x src dst
+  for x in $SHARED; do
+    src=$HOME/.claude/$x dst=$PDIR/$x
+    [ -e "$src" ] || continue
+    if [ -L "$dst" ]; then
+      [ "$(readlink "$dst")" = "$src" ] && continue
+      ln -sfn "$src" "$dst" && echo "relinked $dst"
+    elif [ -e "$dst" ]; then
+      echo "ca: $dst is a real file, left as it is" >&2
+    else
+      ln -s "$src" "$dst" && echo "linked $dst"
+    fi
+  done
+  allow_memory
+  cmd_sync
+}
+
+# Memory is shared (projects/ is a symlink), but Claude Code only exempts its
+# memory folder under the account's own config dir from permission prompts, so
+# a personal session prompted on writes through the other spelling. Allow both
+# spellings in the shared settings.json; appended once, other rules kept.
+allow_memory() {
+  local f=$HOME/.claude/settings.json tmp
+  [ -f "$f" ] || return 0
+  tmp=$f.tmp.$$
+  jq '.permissions.allow = ((.permissions.allow // []) + [
+        "Read(~/.claude/projects/*/memory/**)", "Edit(~/.claude/projects/*/memory/**)",
+        "Read(~/.claude-personal/projects/*/memory/**)", "Edit(~/.claude-personal/projects/*/memory/**)"
+      ] | unique)' "$f" >"$tmp" && [ -s "$tmp" ] && cat "$tmp" >"$f" && echo "memory folders allowed in $f"
+  rm -f "$tmp"
+}
+
+# MCP servers, trusted projects and per-project MCP settings, from work to
+# personal. Personal's own keys win except for those copied.
+cmd_sync() {
+  [ -d "$PDIR" ] || die "no $PDIR: run ca setup"
+  [ -f "$HOME/.claude.json" ] || return 0
+  local p=$PDIR/.claude.json tmp
+  tmp=$p.tmp.$$
+  jq -n --slurpfile w "$HOME/.claude.json" --slurpfile p <(cat "$p" 2>/dev/null) '
+    ($w[0] // {}) as $w | ($p[0] // {}) as $p
+    | ($w | {theme, hasCompletedOnboarding} | with_entries(select(.value != null))) as $prefs
+    | ($w.projects // {} | map_values(
+         {hasTrustDialogAccepted, mcpServers, enabledMcpjsonServers, disabledMcpjsonServers, allowedTools}
+         | with_entries(select(.value != null))) | with_entries(select(.value != {}))) as $proj
+    | $prefs * $p * {mcpServers: ($w.mcpServers // {})} * {projects: $proj}' >"$tmp" &&
+    [ -s "$tmp" ] && mv -f "$tmp" "$p" && chmod 600 "$p" &&
+    echo "synced MCP servers and $(jq '.projects | length' "$p") projects to $p"
+  rm -f "$tmp"
+}
+
+cmd_login() {
+  valid_acct "$1" || die "usage: ca login work|personal"
+  [ "$1" = personal ] && [ ! -d "$PDIR" ] && cmd_setup
+  cat >&2 <<EOF
+Logging in $1 ($(acct_dir "$1")).
+Don't /logout or 'claude auth logout' to switch accounts: it can revoke the
+refresh token. Log in over the old login instead (ca login $1).
+EOF
+  run_as "$1" claude auth login --claudeai
+}
+
+cmd_status() {
+  local st a
+  st=$(state_json) || die "jq failed"
+  for a in work personal; do
+    local dir creds plan login info email
+    dir=$(acct_dir "$a") creds=$dir/.credentials.json
+    plan=$(jq -r '.claudeAiOauth | (.rateLimitTier // "") as $t | (.subscriptionType // "") as $s
+      | if $s == "team" then "Team seat" elif $s == "enterprise" then "Enterprise seat"
+        elif ($t | test("max_20x")) then "Max 20x" elif ($t | test("max_5x")) or $s == "max" then "Max 5x"
+        elif $s == "pro" then "Pro" else $s end' "$creds" 2>/dev/null)
+    if [ "$a" = personal ] && [ ! -d "$PDIR" ]; then
+      login="not set up (ca setup)"
+    else
+      # --foreground: without it timeout puts claude in a background process
+      # group, and touching the terminal from there stops it (ca status hung).
+      if have timeout; then
+        info=$(run_as "$a" timeout --foreground 15 claude auth status --json </dev/null 2>/dev/null)
+      else
+        info=$(run_as "$a" claude auth status --json </dev/null 2>/dev/null)
+      fi
+      if [ "$(jq -r '.loggedIn' <<<"$info" 2>/dev/null)" = true ]; then
+        email=$(jq -r '.email // empty' <<<"$info")
+        login="logged in${email:+ as $email}"
+      else
+        login="not logged in (ca login $a)"
+      fi
+    fi
+    printf '\033[1m%-9s\033[0m %s%s\n' "$a" "${plan:+$plan · }" "$login"
+    jq -r --arg a "$a" '.[$a] as $x
+      | ["five_hour", "seven_day"][] as $k | $x[$k] as $w
+      | "\(if $k == "five_hour" then "5h" else "7d" end)\u001f\($w.pct | floor)\u001f\($w.resets_at // "")"' <<<"$st" |
+    while IFS=$'\x1f' read -r k pct r; do
+      printf '  %s %3s%%%s\n' "$k" "$pct" "${r:+  resets $(clock "$r") · in $(span $((r - $(now))))}"
+    done
+    jq -r --arg a "$a" '.[$a] | "\(.limited)\u001f\(.back // "")\u001f\(.limit.text // "")\u001f\(.updated_at // "")\u001f\(.source // "")\u001f\(.token_expired)"' <<<"$st" |
+    while IFS=$'\x1f' read -r lim back text up src exp; do
+      [ "$lim" = true ] && printf '  \033[31mlimited%s\033[0m%s\n' "${back:+ until $(clock "$back")}" "${text:+  ($text)}"
+      printf '  \033[2mupdated %s%s%s\033[0m\n' "$(ago "$up")" "${src:+ · $src}" "$( [ "$exp" = true ] && echo ' · token expired, numbers stale until it is used')"
+    done
+  done
+  printf '\nmode %s · new sessions on %s · warn %s%% · switch at %s%% (5h) / %s%% (7d)\n' \
+    "$(mode)" "$(jq -r .pick <<<"$st")" "$WARN" "$SWITCH_5H" "$SWITCH_7D"
+}
+
+# Statusline JSON on stdin: rate_limits.{five_hour,seven_day}.{used_percentage,resets_at}.
+record_statusline() {
+  local in a vals
+  in=$(cat)
+  vals=$(jq -c '.rate_limits // empty
+    | {five_hour: (.five_hour // null | if . then {pct: .used_percentage, resets_at: .resets_at} else null end),
+       seven_day: (.seven_day // null | if . then {pct: .used_percentage, resets_at: .resets_at} else null end)}
+    | with_entries(select(.value != null and .value.pct != null))
+    | select(length > 0)' <<<"$in" 2>/dev/null)
+  [ -n "$vals" ] || return 0
+  a=$(env_acct)
+  # Skip the write when nothing changed and the last one is under 30 s old.
+  local f=$CACHE/$a.json
+  if [ -f "$f" ] && jq -e --argjson v "$vals" --argjson now "$(now)" '
+      (.updated_at // 0) > $now - 30
+      and (. as $c | $v | to_entries | all(.value.pct == $c[.key].pct and .value.resets_at == $c[.key].resets_at))' \
+      "$f" >/dev/null 2>&1; then
+    return 0
+  fi
+  cache_update "$a" '. + $v + {updated_at: $now, source: "statusline", token_expired: false} | '"$CLEAR_LIMIT" --argjson v "$vals"
+}
+
+# "resets 3pm", "resets Mon 9am", "resets 3:30pm (Europe/Amsterdam)" → epoch, rolled forward.
+parse_reset() {
+  local text=$1 m tz='' day='' date='' h min=00 ap t n
+  m=$(grep -oiE 'resets (at )?(([A-Za-z]{3,9}),? )?([A-Za-z]{3} [0-9]{1,2},? )?[0-9]{1,2}(:[0-9]{2})? ?(am|pm)?( \([^)]+\))?' <<<"$text" | head -1)
+  [ -n "$m" ] || return 1
+  [[ $m =~ \(([^\)]+)\) ]] && tz=${BASH_REMATCH[1]}
+  m=${m%% (*}
+  if [[ $m =~ resets\ (at\ )?([A-Za-z]{3})\ ([0-9]{1,2}),?\  ]]; then
+    date="${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"            # "Dec 8, 9am"
+  elif [[ $m =~ resets\ (at\ )?([A-Za-z]{3,9}),?\  ]]; then
+    day=${BASH_REMATCH[2]}                                    # "Mon 9am"
+  fi
+  [[ $m =~ ([0-9]{1,2})(:([0-9]{2}))?\ ?([AaPp][Mm])?$ ]] || return 1
+  [ -n "${BASH_REMATCH[2]}${BASH_REMATCH[4]}" ] || return 1   # a bare number isn't a time
+  h=$((10#${BASH_REMATCH[1]})); [ -n "${BASH_REMATCH[3]}" ] && min=${BASH_REMATCH[3]}
+  ap=${BASH_REMATCH[4],,}
+  [ "$ap" = pm ] && [ "$h" -lt 12 ] && h=$((h + 12))
+  [ "$ap" = am ] && [ "$h" -eq 12 ] && h=0
+  local when
+  when=$(printf '%s %02d:%s' "${date:-$day}" "$h" "$min")
+  if [ -n "$tz" ]; then t=$(TZ=$tz date -d "$when" +%s 2>/dev/null); else t=$(date -d "$when" +%s 2>/dev/null); fi
+  [ -n "$t" ] || return 1
+  n=$(now)
+  if [ "$t" -le "$n" ]; then
+    if [ -n "$date" ]; then t=$(date -d "$when next year" +%s 2>/dev/null || echo $((t + 365 * 86400)))
+    elif [ -n "$day" ]; then t=$((t + 7 * 86400))
+    else t=$((t + 86400)); fi
+  fi
+  echo "$t"
+}
+
+# StopFailure hook JSON on stdin (error rate_limit): mark the account limited,
+# then show a toast in tmux.
+record_stop_failure() {
+  local in a text win until other_a st msg back
+  in=$(cat)
+  a=$(env_acct)
+  text=$(jq -r '.last_assistant_message // .error_details // .message // "" | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")' <<<"$in" 2>/dev/null)
+  text=${text:0:200}
+  case ${text,,} in
+    *5-hour*|*5\ hour*|*session\ limit*) win=five_hour ;;
+    *weekly*|*week*|*7-day*|*opus\ limit*) win=seven_day ;;
+    *)
+      # Unnamed ("You've hit your limit"): the window nearest its end of the cached ones.
+      win=$(jq -r 'if (.seven_day.pct // 0) > (.five_hour.pct // 0) then "seven_day" else "five_hour" end' "$CACHE/$a.json" 2>/dev/null)
+      win=${win:-five_hour} ;;
+  esac
+  local parsed=true
+  until=$(parse_reset "$text")
+  if [ -z "$until" ]; then
+    parsed=false
+    until=$(jq -r --arg w "$win" --argjson now "$(now)" '.[$w].resets_at // empty | select(. > $now)' "$CACHE/$a.json" 2>/dev/null)
+    [ -n "$until" ] || until=$(( $(now) + 3600 ))
+  fi
+  cache_update "$a" '.limited = {until: $until, window: $w, text: $t, at: $now} | .updated_at = $now | .source = "hook"
+                     | .[$w] = ((.[$w] // {}) + {pct: 100, resets_at: (if $parsed or (.[$w].resets_at // 0) <= $now then $until else .[$w].resets_at end)})' \
+    --argjson until "$until" --arg w "$win" --arg t "$text" --argjson parsed "$parsed"
+
+  [ -n "$TMUX_PANE" ] && [ "$TMUX_AGENT_STATE" != off ] && have tmux || return 0
+  tmux refresh-client -S 2>/dev/null
+  # Ask on the pane what to do next; in the background, as the hook must return.
+  ("$0" menu "$TMUX_PANE" --limit >/dev/null 2>&1 &)
+  return 0
+}
+
+iso_epoch() { [ -n "$1" ] && [ "$1" != null ] && date -d "$1" +%s 2>/dev/null; }
+
+# One account's usage from the OAuth usage endpoint. Reads the access token,
+# never refreshes it (Claude Code rotates refresh tokens itself).
+poll_one() {
+  local a=$1 creds tok exp code hdr body ra n
+  creds=$(acct_dir "$a")/.credentials.json
+  [ -f "$creds" ] || return 0
+  n=$(now)
+  [ "$(cat "$CACHE/$a.next" 2>/dev/null || echo 0)" -le "$n" ] || return 0
+  tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$creds" 2>/dev/null)
+  exp=$(jq -r '.claudeAiOauth.expiresAt // 0' "$creds" 2>/dev/null)
+  if [ -z "$tok" ] || [ $((exp / 1000)) -le "$n" ]; then
+    cache_update "$a" '.token_expired = true'
+    echo $((n + 300)) >"$CACHE/$a.next"
+    return 0
+  fi
+  hdr=$(mktemp "$CACHE/.hdr.XXXXXX") body=$(mktemp "$CACHE/.body.XXXXXX")
+  code=$(curl -sS -m 15 -o "$body" -D "$hdr" -w '%{http_code}' \
+    -H @<(printf 'Authorization: Bearer %s\n' "$tok") \
+    -H 'anthropic-beta: oauth-2025-04-20' -H 'Accept: application/json' \
+    "$USAGE_URL" 2>/dev/null)
+  unset tok
+  case $code in
+    200)
+      local f5 r5 f7 r7
+      read -r f5 r5 f7 r7 < <(jq -r '[.five_hour.utilization, .five_hour.resets_at, .seven_day.utilization, .seven_day.resets_at]
+                                    | map(if . == null then "null" else tostring end) | join(" ")' "$body" 2>/dev/null)
+      r5=$(iso_epoch "$r5"); r7=$(iso_epoch "$r7")
+      cache_update "$a" '
+        (if $f5 != "null" then .five_hour = {pct: ($f5 | tonumber), resets_at: (if $r5 == "" then null else ($r5 | tonumber) end)} else . end)
+        | (if $f7 != "null" then .seven_day = {pct: ($f7 | tonumber), resets_at: (if $r7 == "" then null else ($r7 | tonumber) end)} else . end)
+        | .updated_at = $now | .source = "poll" | .token_expired = false | '"$CLEAR_LIMIT" \
+        --arg f5 "${f5:-null}" --arg r5 "$r5" --arg f7 "${f7:-null}" --arg r7 "$r7"
+      echo $((n + 60)) >"$CACHE/$a.next" ;;
+    401)
+      cache_update "$a" '.token_expired = true'
+      echo $((n + 300)) >"$CACHE/$a.next" ;;
+    429|403|5*)
+      ra=$(awk -F': *' 'tolower($1) == "retry-after" { gsub(/\r/, "", $2); print $2 }' "$hdr")
+      [[ $ra =~ ^[0-9]+$ ]] || ra=300
+      echo $((n + ra)) >"$CACHE/$a.next"
+      echo "ca: $a usage poll: HTTP $code, retrying in $(span "$ra")" >&2 ;;
+    *)
+      echo $((n + 300)) >"$CACHE/$a.next"
+      echo "ca: $a usage poll failed (${code:-no response})" >&2 ;;
+  esac
+  rm -f "$hdr" "$body"
+}
+
+cmd_poll() {
+  [ "$(uname -s)" = Darwin ] && return 0   # the token is in the Keychain there
+  have curl || return 0
+  mkdir -p "$CACHE"
+  local stale=0 a
+  [ "$1" = --if-stale ] && stale=1
+  exec 8>"$CACHE/poll.lock"
+  have flock && { flock -n 8 || return 0; }
+  for a in work personal; do
+    if [ "$stale" = 1 ]; then
+      local up
+      up=$(jq -r '.updated_at // 0' "$CACHE/$a.json" 2>/dev/null || echo 0)
+      [ "${up:-0}" -gt $(( $(now) - 300 )) ] && continue
+    else
+      rm -f "$CACHE/$a.next"
+    fi
+    poll_one "$a"
+  done
+  have tmux && [ -n "$TMUX" ] && tmux refresh-client -S 2>/dev/null
+  return 0
+}
+
+# The claude process under a pane, and its argv.
+pane_claude_args() {
+  local pane_pid=$1
+  awk -v root="$pane_pid" '
+    { parent[$1] = $2; comm[$1] = $3 }
+    END {
+      for (p in comm) {
+        c = comm[p]; sub(/.*\//, "", c)
+        if (c != "claude" && c !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) continue
+        for (q = p; q != "" && d++ < 64; q = parent[q]) if (q == root) { print p; exit }
+        d = 0
+      }
+    }' <(ps -A -o pid= -o ppid= -o comm=) | head -1 | xargs -r ps -o args= -p 2>/dev/null
+}
+
+CLIENT=''
+say() {
+  if have tmux; then tmux display-message ${CLIENT:+-c "$CLIENT"} -d 4000 "$*" 2>/dev/null; fi
+  echo "$*" >&2
+}
+
+cmd_move() {
+  local pane='' target='' cont='' x info kind state session acct pane_pid msg args flags='' i cmd
+  for x in "$@"; do
+    case $x in
+      --continue) cont=1 ;;
+      work|personal) target=$x ;;
+      %*) pane=$x ;;
+      ?*) CLIENT=$x ;;
+    esac
+  done
+  case $CLIENT in *'#{'*) CLIENT='' ;; esac
+  [ -n "$pane" ] || die "usage: ca move <pane> [work|personal] [--continue] [client]"
+  info=$(tmux display -p -t "$pane" '#{@agent_kind}|#{@agent_state}|#{@agent_session}|#{@agent_account}|#{pane_pid}|#{@agent_msg}' 2>/dev/null) ||
+    { say "ca move: no pane $pane"; return 1; }
+  IFS='|' read -r kind state session acct pane_pid msg <<<"$info"
+  [ "$kind" = claude ] || { say "ca move: no Claude session in this pane"; return 1; }
+  [ "$state" = working ] && { say "ca move: Claude is working · wait for it or press Esc first"; return 1; }
+  [ -n "$session" ] || { say "ca move: this session has no id yet · send a prompt first"; return 1; }
+  [ -n "$target" ] || target=$(other "${acct:-work}")
+  [ "$target" = "${acct:-work}" ] && { say "ca move: already on $target"; return 0; }
+  [ "$target" = personal ] && [ ! -f "$PDIR/.credentials.json" ] && { say "ca move: personal has no login · run ca login personal"; return 1; }
+  tmux set -pu -t "$pane" @claude_limit 2>/dev/null
+  args=$(pane_claude_args "$pane_pid")
+  case " $args " in *' --dangerously-skip-permissions '*) flags=' --dangerously-skip-permissions' ;; esac
+  say "moving to $target…"
+  # A permission prompt or question dialog: Esc closes it (not after a stop,
+  # where the prompt is already free). Then clear the input and exit.
+  if [ "$state" = waiting ] && [ "${msg#stopped}" = "$msg" ]; then
+    tmux send-keys -t "$pane" Escape; sleep 0.3
+  fi
+  tmux send-keys -t "$pane" C-u
+  tmux send-keys -t "$pane" -l '/exit'
+  sleep 0.2
+  tmux send-keys -t "$pane" Enter
+  for i in $(seq 1 25); do
+    cmd=$(tmux display -p -t "$pane" '#{pane_current_command}' 2>/dev/null)
+    case $cmd in bash|zsh|sh|fish|-bash|-zsh|-sh|-fish|login) break ;; esac
+    sleep 0.2
+  done
+  case $cmd in bash|zsh|sh|fish|-bash|-zsh|-sh|-fish|login) ;;
+    *) say "ca move: Claude didn't exit within 5s · left it running"; return 1 ;;
+  esac
+  # A prompt after the flags starts the resumed session with it.
+  tmux send-keys -t "$pane" -l "c @$target --resume $session$flags${cont:+ continue}"
+  tmux send-keys -t "$pane" Enter
+  if [ -n "$cont" ]; then say "continuing on $target"; else say "resumed on $target"; fi
+}
+
+# The client showing a pane's window, if any.
+pane_client() {
+  local sess win
+  read -r sess win < <(tmux display -p -t "$1" '#{session_id} #{window_id}' 2>/dev/null) || return 0
+  tmux list-clients -F '#{client_name} #{session_id} #{window_id}' 2>/dev/null |
+    awk -v s="$sess" -v w="$win" '$2 == s && $3 == w { print $1; exit }'
+}
+
+# Menu text is a tmux format: a literal # is ##.
+fmt() { printf '%s' "${1//#/##}"; }
+
+# The menu for a pane: prefix A, and by itself when the pane's session hits a
+# limit. At a limit nobody is looking at, the pane is marked (@claude_limit)
+# and the menu opens when you next go to it (tmux.conf hooks).
+cmd_menu() {
+  local pane='' client='' limit='' x
+  for x in "$@"; do
+    case $x in
+      --limit) limit=1 ;;
+      %*) pane=$x ;;
+      ?*) client=$x ;;
+    esac
+  done
+  case $client in *'#{'*) client='' ;; esac
+  [ -n "$pane" ] || die "usage: ca menu <pane> [client] [--limit]"
+  [ -n "$client" ] || client=$(pane_client "$pane")
+  if [ -z "$client" ]; then
+    if [ -n "$limit" ]; then
+      tmux set -p -t "$pane" @claude_limit 1
+      local sname
+      sname=$(tmux display -p -t "$pane" '#{session_name}' 2>/dev/null)
+      tmux display-message -d 8000 "Claude hit a limit in $sname · its menu opens when you go there" 2>/dev/null
+    fi
+    return 0
+  fi
+  tmux set -pu -t "$pane" @claude_limit 2>/dev/null
+
+  local info kind state acct st self title items=() choice='' n=0
+  self=$(readlink -f "$0")
+  info=$(tmux display -p -t "$pane" '#{@agent_kind}|#{@agent_state}|#{@agent_account}' 2>/dev/null)
+  IFS='|' read -r kind state acct <<<"$info"
+  acct=${acct:-work}
+  st=$(state_json)
+  local o=$(other "$acct") lim back pct win oon olim oback
+  IFS=$'\x1f' read -r lim back pct win oon olim oback <<<"$(jq -r --arg a "$acct" --arg o "$o" '[
+      .[$a].limited, (.[$a].back // ""), (.[$a].five_hour.pct | floor), (.[$a].limit.window // "five_hour"),
+      .[$o].ok, .[$o].limited, (.[$o].back // "")] | map(tostring) | join("\u001f")' <<<"$st")"
+  add() { items+=("$@"); n=$((n + 1)); }
+
+  if [ "$kind" = claude ]; then
+    if [ -n "$limit" ] || [ "$lim" = true ]; then
+      title="$acct hit its $([ "$win" = seven_day ] && echo weekly || echo 5h) limit${back:+ · back $(clock "$back")}"
+    else
+      title="claude · this pane on $acct · 5h $pct%"
+    fi
+    if [ "$oon" != true ]; then
+      add "-no $o login · ca login $o" "" ""
+    elif [ "$olim" = true ]; then
+      add "-$o is limited too${oback:+ · back $(clock "$oback")}" "" ""
+    elif [ -n "$limit" ] || [ "$lim" = true ]; then
+      choice=$n
+      add "Continue on $o" "" "run-shell -b \"'$self' move '$pane' $o --continue '$client'\""
+      add "Continue on $o, no \"continue\" message" c "run-shell -b \"'$self' move '$pane' $o '$client'\""
+    else
+      choice=$n
+      add "Move this session to $o" m "run-shell -b \"'$self' move '$pane' $o '$client'\""
+    fi
+    if [ -n "$limit" ] || [ "$lim" = true ]; then
+      add "Wait for $acct$( [ -n "$back" ] && echo " (back $(clock "$back"))")" w \
+        "display-message -d 3000 \"waiting for $acct\""
+    fi
+  else
+    title="claude accounts"
+    add "-no Claude session in this pane" "" ""
+  fi
+  items+=("")
+  n=$((n + 1))
+  add "New sessions: $(mode) ▸" d "run-shell -b \"'$self' menu-mode '$client'\""
+  add "Usage details…" u "display-popup -E -w 70% -h 60% -T ' claude accounts ' \"'$HOME/.local/bin/tmux-claude-accounts' '$pane'\""
+
+  local i
+  for i in "${!items[@]}"; do
+    # names and commands are formats; keys are not (every third of a 3-tuple)
+    items[$i]=$(fmt "${items[$i]}")
+  done
+  tmux display-menu -c "$client" -t "$pane" -T "#[align=centre] $(fmt "$title") " -x C -y C ${choice:+-C "$choice"} "${items[@]}"
+}
+
+# Where new sessions go, as a menu (from the pane menu's "New sessions").
+cmd_menu_mode() {
+  local client=$1 self m cur
+  self=$(readlink -f "$0")
+  cur=$(mode)
+  set --
+  for m in auto work personal; do
+    local label=$m
+    case $m in
+      auto) label="auto · work until $SWITCH_5H% (5h) / $SWITCH_7D% (7d), then personal" ;;
+    esac
+    [ "$m" = "$cur" ] && label="● $label" || label="  $label"
+    set -- "$@" "$label" "${m:0:1}" "run-shell -b \"'$self' use $m >/dev/null; tmux display-message -d 3000 'new sessions: $m'\""
+  done
+  tmux display-menu ${client:+-c "$client"} -T "#[align=centre] new sessions " -x C -y C "$@"
+}
+
+case $1 in
+  ''|status) cmd_status ;;
+  use) cmd_use "$2" ;;
+  pick) cmd_pick "$2" ;;
+  setup) cmd_setup ;;
+  sync) cmd_sync ;;
+  login) cmd_login "$2" ;;
+  record)
+    case $2 in
+      statusline) record_statusline ;;
+      stop-failure) record_stop_failure ;;
+      *) die "usage: ca record statusline|stop-failure" ;;
+    esac
+    exit 0 ;;
+  poll) shift; cmd_poll "$@" ;;
+  move) shift; cmd_move "$@" ;;
+  menu) shift; cmd_menu "$@" ;;
+  menu-mode) cmd_menu_mode "$2" ;;
+  state) state_json ;;
+  -h|--help|help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command $1 (ca help)" ;;
+esac
