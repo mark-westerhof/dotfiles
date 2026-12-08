@@ -21,6 +21,7 @@
 #   ca menu <pane> [client] [--limit]
 #                                  the tmux menu for a pane (prefix A; opened by itself at a limit)
 #   ca state                       the JSON the tmux segment and popup read
+#   ca plan work|personal          the account's plan ("Max 5x", …), nothing without a login
 #
 # Cache: ~/.cache/claude-accounts/<acct>.json
 #   {five_hour:{pct,resets_at}, seven_day:{pct,resets_at},
@@ -59,6 +60,42 @@ run_as() {
   if [ "$a" = personal ]; then CLAUDE_CONFIG_DIR=$PDIR "$@"; else env -u CLAUDE_CONFIG_DIR "$@"; fi
 }
 
+# The Mac keeps a login in the Keychain, not in .credentials.json: the service
+# is "Claude Code-credentials", suffixed with the first 8 hex of the config
+# dir's sha256 for any dir but the default.
+darwin() { [ "$OSTYPE" != "${OSTYPE#darwin}" ]; }
+keychain_svc() {
+  if [ "$1" = personal ]; then
+    printf 'Claude Code-credentials-%s' "$(printf '%s' "$PDIR" | shasum -a 256 | cut -c1-8)"
+  else
+    printf 'Claude Code-credentials'
+  fi
+}
+has_login() {
+  if darwin; then security find-generic-password -s "$(keychain_svc "$1")" >/dev/null 2>&1
+  else [ -f "$(acct_dir "$1")/.credentials.json" ]; fi
+}
+# The login's JSON ({claudeAiOauth: {...}}), or nothing.
+creds_json() {
+  if darwin; then security find-generic-password -s "$(keychain_svc "$1")" -w 2>/dev/null
+  else cat "$(acct_dir "$1")/.credentials.json" 2>/dev/null; fi
+}
+# "Team seat", "Max 5x", … or nothing without a login.
+plan_name() {
+  creds_json "$1" | jq -r '.claudeAiOauth | (.rateLimitTier // "") as $t | (.subscriptionType // "") as $s
+    | if $s == "team" then "Team seat" elif $s == "enterprise" then "Enterprise seat"
+      elif ($t | test("max_20x")) then "Max 20x" elif ($t | test("max_5x")) or $s == "max" then "Max 5x"
+      elif $s == "pro" then "Pro" elif $s != "" then $s else "Claude" end' 2>/dev/null
+}
+
+# Epoch → local time, GNU date or BSD date.
+fmt_epoch() { date -d "@$1" "+$2" 2>/dev/null || date -r "$1" "+$2"; }
+# A local (or $TZ) time in format $2 (BSD strptime, e.g. '%b %d %H:%M') → epoch.
+to_epoch() {
+  if date -d now >/dev/null 2>&1; then date -d "$1" +%s 2>/dev/null
+  else date -j -f "$2:%S" "$1:00" +%s 2>/dev/null; fi
+}
+
 mode() {
   local m
   m=$(cat "$CFG/mode" 2>/dev/null)
@@ -70,8 +107,8 @@ clock() {
   local t=$1 n
   [ -n "$t" ] && [ "$t" != null ] || return 0
   n=$(now)
-  if [ $((t - n)) -lt 72000 ]; then date -d "@$t" +%H:%M 2>/dev/null || date -r "$t" +%H:%M
-  else date -d "@$t" '+%a %H:%M' 2>/dev/null || date -r "$t" '+%a %H:%M'; fi
+  if [ $((t - n)) -lt 72000 ]; then fmt_epoch "$t" %H:%M
+  else fmt_epoch "$t" '%a %H:%M'; fi
 }
 # "1h 12m", "6m", "2d 3h"
 span() {
@@ -119,7 +156,7 @@ CLEAR_LIMIT='
 state_json() {
   local plogin=false psetup=false
   [ -d "$PDIR" ] && psetup=true
-  [ -f "$PDIR/.credentials.json" ] && plogin=true
+  [ -d "$PDIR" ] && has_login personal && plogin=true
   jq -n --argjson now "$(now)" --arg mode "$(mode)" \
     --argjson warn "$WARN" --argjson s5 "$SWITCH_5H" --argjson s7 "$SWITCH_7D" \
     --argjson psetup "$psetup" --argjson plogin "$plogin" \
@@ -182,7 +219,7 @@ cmd_use() {
   case $1 in work|personal|auto) ;; *) die "usage: ca use work|personal|auto" ;; esac
   mkdir -p "$CFG"
   echo "$1" >"$CFG/mode"
-  [ "$1" = personal ] && [ ! -f "$PDIR/.credentials.json" ] && echo "ca: personal has no login yet: run ca login personal" >&2
+  [ "$1" = personal ] && ! has_login personal && echo "ca: personal has no login yet: run ca login personal" >&2
   echo "new sessions: $1$( [ "$1" = auto ] && echo " (now $(cmd_pick))")"
   have tmux && [ -n "$TMUX" ] && tmux refresh-client -S 2>/dev/null
   return 0
@@ -259,11 +296,7 @@ cmd_status() {
   st=$(state_json) || die "jq failed"
   for a in work personal; do
     local dir creds plan login info email
-    dir=$(acct_dir "$a") creds=$dir/.credentials.json
-    plan=$(jq -r '.claudeAiOauth | (.rateLimitTier // "") as $t | (.subscriptionType // "") as $s
-      | if $s == "team" then "Team seat" elif $s == "enterprise" then "Enterprise seat"
-        elif ($t | test("max_20x")) then "Max 20x" elif ($t | test("max_5x")) or $s == "max" then "Max 5x"
-        elif $s == "pro" then "Pro" else $s end' "$creds" 2>/dev/null)
+    plan=$(plan_name "$a")
     if [ "$a" = personal ] && [ ! -d "$PDIR" ]; then
       login="not set up (ca setup)"
     else
@@ -339,12 +372,26 @@ parse_reset() {
   [ "$ap" = pm ] && [ "$h" -lt 12 ] && h=$((h + 12))
   [ "$ap" = am ] && [ "$h" -eq 12 ] && h=0
   local when
-  when=$(printf '%s %02d:%s' "${date:-$day}" "$h" "$min")
-  if [ -n "$tz" ]; then t=$(TZ=$tz date -d "$when" +%s 2>/dev/null); else t=$(date -d "$when" +%s 2>/dev/null); fi
+  # GNU date reads "Mon 09:00" as this week's Monday; BSD date can't, so take
+  # today's time and step to that weekday.
+  local hm fmt=%H:%M when i
+  hm=$(printf '%02d:%s' "$h" "$min")
+  when=$hm
+  if [ -n "$date" ]; then when="$date $hm" fmt='%b %d %H:%M'
+  elif [ -n "$day" ] && date -d now >/dev/null 2>&1; then when="$day $hm"; fi
+  # An empty TZ means UTC, so set it only for a named zone.
+  tzrun() { if [ -n "$tz" ]; then TZ=$tz "$@"; else "$@"; fi; }
+  t=$(tzrun to_epoch "$when" "$fmt")
   [ -n "$t" ] || return 1
+  if [ -n "$day" ] && [ "$when" = "$hm" ]; then
+    for i in 0 1 2 3 4 5 6; do
+      [ "$(tzrun fmt_epoch "$t" %a | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${day:0:3}" | tr '[:upper:]' '[:lower:]')" ] && break
+      t=$((t + 86400))
+    done
+  fi
   n=$(now)
   if [ "$t" -le "$n" ]; then
-    if [ -n "$date" ]; then t=$(date -d "$when next year" +%s 2>/dev/null || echo $((t + 365 * 86400)))
+    if [ -n "$date" ]; then t=$((t + 365 * 86400))
     elif [ -n "$day" ]; then t=$((t + 7 * 86400))
     else t=$((t + 86400)); fi
   fi
@@ -498,7 +545,7 @@ cmd_move() {
   [ -n "$session" ] || { say "ca move: this session has no id yet · send a prompt first"; return 1; }
   [ -n "$target" ] || target=$(other "${acct:-work}")
   [ "$target" = "${acct:-work}" ] && { say "ca move: already on $target"; return 0; }
-  [ "$target" = personal ] && [ ! -f "$PDIR/.credentials.json" ] && { say "ca move: personal has no login · run ca login personal"; return 1; }
+  [ "$target" = personal ] && ! has_login personal && { say "ca move: personal has no login · run ca login personal"; return 1; }
   tmux set -pu -t "$pane" @claude_limit 2>/dev/null
   args=$(pane_claude_args "$pane_pid")
   case " $args " in *' --dangerously-skip-permissions '*) flags=' --dangerously-skip-permissions' ;; esac
@@ -650,6 +697,7 @@ case $1 in
   menu) shift; cmd_menu "$@" ;;
   menu-mode) cmd_menu_mode "$2" ;;
   state) state_json ;;
+  plan) valid_acct "$2" || die "usage: ca plan work|personal"; plan_name "$2" ;;
   -h|--help|help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (ca help)" ;;
 esac

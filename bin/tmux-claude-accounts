@@ -22,7 +22,9 @@ C_WORK=${C_WORK:-#56b6c2} C_PERSONAL=${C_PERSONAL:-#c678dd}
 now() { date +%s; }
 clock() {
   [ -n "$1" ] || return 0
-  if [ $(($1 - $(now))) -lt 72000 ]; then date -d "@$1" +%H:%M; else date -d "@$1" '+%a %H:%M'; fi
+  local f='%a %H:%M'
+  [ $(($1 - $(now))) -lt 72000 ] && f=%H:%M
+  date -d "@$1" "+$f" 2>/dev/null || date -r "$1" "+$f"
 }
 span() {
   local d=$1
@@ -32,19 +34,12 @@ span() {
   else echo "$((d / 86400))d $((d % 86400 / 3600))h"; fi
 }
 
-# "Team seat", "Max 5x", … from the login's own fields (no token read).
+# "Team seat", "Max 5x", … from the login (a file, or the Keychain on the Mac).
+# Asked once per popup: it doesn't change while it is open.
+declare -A PLAN
 plan() {
-  local dir=$HOME/.claude f
-  [ "$1" = personal ] && dir=$HOME/.claude-personal
-  f=$dir/.credentials.json
-  [ -f "$f" ] || { echo "not logged in · ca login $1"; return; }
-  jq -r '.claudeAiOauth | (.rateLimitTier // "") as $t | (.subscriptionType // "") as $s
-    | if $s == "team" then "Team seat"
-      elif $s == "enterprise" then "Enterprise seat"
-      elif ($t | test("max_20x")) then "Max 20x"
-      elif ($t | test("max_5x")) or $s == "max" then "Max 5x"
-      elif $s == "pro" then "Pro"
-      elif $s != "" then $s else "Claude" end' "$f" 2>/dev/null
+  [ -n "${PLAN[$1]+x}" ] || PLAN[$1]=$("$CA" plan "$1" 2>/dev/null)
+  printf '%s' "${PLAN[$1]:-not logged in · ca login $1}"
 }
 
 # Sessions whose panes carry @agent_account=$1: "dotfiles · fortiagent ×2 · relay nightly".

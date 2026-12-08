@@ -79,11 +79,7 @@ ln -sf $CHECKOUT_PATH/bin/tmux-agent-sessions ~/.local/bin/tmux-agent-sessions
 ln -sf $CHECKOUT_PATH/bin/ca ~/.local/bin/ca
 ln -sf $CHECKOUT_PATH/bin/tmux-claude-limits ~/.local/bin/tmux-claude-limits
 ln -sf $CHECKOUT_PATH/bin/tmux-claude-accounts ~/.local/bin/tmux-claude-accounts
-# Not on the Mac, which has one account: no ~/.claude-personal keeps the
-# segment empty there.
-if [ "$(uname)" != "Darwin" ]; then
-    ~/.local/bin/ca setup
-fi
+~/.local/bin/ca setup
 
 # relay (phase-by-phase agent harness), from its own checkout when present
 if [ -x ~/build/github/relay/bin/relay ]; then

@@ -5,7 +5,7 @@
 #   warn          work 91% → personal at 95%          (yellow, at WARN)
 #   switched      [ on personal 12%] work back 17:00  (pill: auto moved new sessions)
 #   both limited  both limited · work 17:00           (red)
-# Prints nothing without ~/.claude-personal (one account, as on the Mac).
+# Prints nothing without ~/.claude-personal (one account).
 # The segment is a range=user|limits, so clicking it opens tmux-claude-accounts.
 [ -d "$HOME/.claude-personal" ] || exit 0
 CA=$HOME/.local/bin/ca
@@ -18,7 +18,8 @@ LEFT=$'\xee\x82\xb6' RIGHT=$'\xee\x82\xb4'   # powerline round caps (U+E0B6, U+E
 
 # Fresh numbers when no session has reported for 5 minutes, in the background:
 # the bar never waits on the network.
-(setsid "$CA" poll --if-stale >/dev/null 2>&1 &)
+# No poll on the Mac (ca poll returns at once there), so no launch for it.
+case $OSTYPE in darwin*) ;; *) (setsid "$CA" poll --if-stale >/dev/null 2>&1 &) ;; esac
 
 colours=$(tmux show -gv @claude_work \; show -gv @claude_personal 2>/dev/null)
 { read -r C_WORK; read -r C_PERSONAL; } <<<"$colours"
@@ -33,7 +34,9 @@ IFS=$'\x1f' read -r pick mode why both wback ppct pback <<<"$(jq -r '[
 
 clock() {
   [ -n "$1" ] || return 0
-  if [ $(($1 - $(date +%s))) -lt 72000 ]; then date -d "@$1" +%H:%M; else date -d "@$1" '+%a %H:%M'; fi
+  local f='%a %H:%M'
+  [ $(($1 - $(date +%s))) -lt 72000 ] && f=%H:%M
+  date -d "@$1" "+$f" 2>/dev/null || date -r "$1" "+$f"
 }
 icon() { [ "$1" = personal ] && printf '%s' "$I_PERSONAL" || printf '%s' "$I_WORK"; }
 colour() { [ "$1" = personal ] && printf '%s' "$C_PERSONAL" || printf '%s' "$C_WORK"; }
