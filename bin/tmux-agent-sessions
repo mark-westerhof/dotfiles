@@ -7,9 +7,19 @@
 #   ctrl-w waiting only · ctrl-x kill · ctrl-r refresh
 # fzf calls back into this script with: list [--waiting] | preview <session> |
 #   approve <session> | move <session> | kill <session> <client> | header | toggle
-self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-TAB=$(printf '\t')
-US=$(printf '\037')   # pane line separator: tmux escapes it in formats, but read keeps empty fields, unlike tabs
+#
+# Speed: fzf runs a callback on every cursor move, and on the work Linux box the
+# endpoint agents (FortiEDR, FortiClient fmon) hold every exec for ~60ms and
+# every open of a hot system file (libc, locale-archive) for 10-25ms. So each
+# callback is one bash plus as few programs as possible: one tmux call fetches
+# colours and panes together, and dates, padding and trimming stay in bash.
+shopt -s extglob
+case $0 in /*) self=$0 ;; *) self=$PWD/${0#./} ;; esac
+here=${self%/*}
+run="'$BASH' '$self'"   # how fzf calls back: skips the env lookup of the shebang
+TAB=$'\t'
+US=$'\037'   # pane line separator: tmux escapes it in formats, but read keeps empty fields, unlike tabs
+now=${EPOCHSECONDS:-$(date +%s)}
 BG='#282c34' FG='#abb2bf' BORDER='#3b4048' DIM='#5c6370' SEL='#2c313a'
 I_WAITING=$'\xf3\xb0\xb9\x87'   # nf-md-hand_back_right
 I_WORKING=$'\xf3\xb0\xa6\x96'   # nf-md-progress_clock
@@ -25,40 +35,39 @@ I_SEARCH=$'\xee\xa9\xad'        # nf-cod-search
 # 24-bit ANSI foreground from #rrggbb
 ansi() { local h=${1#\#}; printf '\033[38;2;%d;%d;%dm' "$((16#${h:0:2}))" "$((16#${h:2:2}))" "$((16#${h:4:2}))"; }
 
-load_colours() {
-  local c
-  c=$(tmux show -gv @agent_waiting \; show -gv @agent_working \; show -gv @agent_done \; show -gv @host_accent \; \
-    show -gv @claude_work \; show -gv @claude_personal 2>/dev/null)
-  { read -r C_WAITING; read -r C_WORKING; read -r C_DONE; read -r ACCENT; read -r C_WORK; read -r C_PERSONAL; } <<<"$c"
+PANE_FMT="#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}$TAB#{@agent_pid}$TAB#{@agent_account}"
+
+# One tmux call: the colours into C_*, and the panes (list-panes args "$@") into
+# PANES, one per line, tab-separated: session, pane, kind, state, since, command,
+# window index, window name, active pane of the active window, message,
+# orchestrator pid, Claude account (work|personal). awk's norm() cleans them up.
+fetch() {
+  local out c
+  out=$(tmux display -p '#{@agent_waiting}|#{@agent_working}|#{@agent_done}|#{@host_accent}|#{@claude_work}|#{@claude_personal}' \; \
+    list-panes "$@" -F "$PANE_FMT" 2>/dev/null)
+  c=${out%%$'\n'*}
+  case $out in *$'\n'*) PANES=${out#*$'\n'} ;; *) PANES='' ;; esac
+  IFS='|' read -r C_WAITING C_WORKING C_DONE ACCENT C_WORK C_PERSONAL <<<"$c"
   C_WAITING=${C_WAITING:-#d19a66} C_WORKING=${C_WORKING:-#61afef} C_DONE=${C_DONE:-#98c379} ACCENT=${ACCENT:-#61afef}
   C_WORK=${C_WORK:-#56b6c2} C_PERSONAL=${C_PERSONAL:-#c678dd}
 }
 
-# All panes, one per line: session, pane, kind, state, since, command,
-# window index, window name, active pane of the active window, message, orchestrator pid,
-# Claude account (work|personal).
-# An agent pane back at a plain shell (agent killed without SessionEnd) reads as no agent.
-# relay and Bug Desk report from outside their pane, which is usually at a shell,
-# so their recorded pid decides instead: dead while working reads as waiting
-# ("exited unexpectedly"), dead while waiting stays waiting until you have seen
-# it (tmux-agent-state --sweep), dead otherwise is no agent.
-panes() {
-  tmux list-panes "$@" -F "#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}$TAB#{@agent_pid}$TAB#{@agent_account}" 2>/dev/null |
-    awk -F '\t' -v OFS="$US" '
-      function alive(pid) { return pid !~ /^[0-9]+$/ || system("kill -0 " pid " 2>/dev/null") == 0 }
-      $3 == "relay" || $3 == "bugdesk" {
-        if ($11 != "" && !alive($11)) {
-          if ($4 == "working") { $4 = "waiting"; $10 = "exited unexpectedly" }
-          else if ($4 != "waiting") { $3 = ""; $4 = ""; $12 = "" }
-        }
-        $1 = $1; print; next
-      }
-      $6 ~ /^-?(bash|zsh|sh|fish|login)$/ { $3 = ""; $4 = ""; $12 = "" }
-      { $1 = $1; print }'
-}
-
-# awk helpers shared by list and preview: urgency rank and age text.
+# norm(): an agent pane back at a plain shell (agent killed without SessionEnd)
+# reads as no agent. relay and Bug Desk report from outside their pane, which is
+# usually at a shell, so their recorded pid decides instead: dead while working
+# reads as waiting ("exited unexpectedly"), dead while waiting stays waiting
+# until you have seen it (tmux-agent-state --sweep), dead otherwise is no agent.
+# rank() and age(): urgency rank and age text.
 AWK_LIB='
+function alive(pid) { return pid !~ /^[0-9]+$/ || system("kill -0 " pid " 2>/dev/null") == 0 }
+function norm() {
+  if ($3 == "relay" || $3 == "bugdesk") {
+    if ($11 != "" && !alive($11)) {
+      if ($4 == "working") { $4 = "waiting"; $10 = "exited unexpectedly" }
+      else if ($4 != "waiting") { $3 = ""; $4 = ""; $12 = "" }
+    }
+  } else if ($6 ~ /^-?(bash|zsh|sh|fish|login)$/) { $3 = ""; $4 = ""; $12 = "" }
+}
 function rank(kind, state) {
   if (kind == "") return 4
   if (state == "waiting") return 0
@@ -76,12 +85,15 @@ function age(s,   d) {
 }'
 
 cmd_list() {
-  load_colours
   local only_waiting=0
   [ "$1" = --waiting ] && only_waiting=1
+  [ -n "$FETCHED" ] || fetch -a
   # Dead relay and Bug Desk runs you have seen leave their pane first.
-  "$(dirname "$self")/tmux-agent-state" --sweep
-  panes -a | awk -F "$US" -v now="$(date +%s)" -v only="$only_waiting" \
+  case $PANES in *"${TAB}relay${TAB}"*|*"${TAB}bugdesk${TAB}"*)
+    "$here/tmux-agent-state" --sweep
+    fetch -a ;;
+  esac
+  printf '%s\n' "$PANES" | awk -F '\t' -v now="$now" -v only="$only_waiting" \
     -v c0="$(ansi "$C_WAITING")" -v c1="$(ansi "$C_WORKING")" -v c2="$(ansi "$C_DONE")" -v c3="$(ansi "$DIM")" \
     -v dim="$(ansi "$DIM")" -v rst=$'\033[0m' \
     -v i0="$I_WAITING" -v i1="$I_WORKING" -v i2="$I_DONE" -v i3="$I_IDLE" \
@@ -91,7 +103,9 @@ cmd_list() {
     BEGIN { acol["work"] = cwork; acol["personal"] = cpersonal; col[0] = c0; col[1] = c1; col[2] = c2; col[3] = c3; icon[0] = i0; icon[1] = i1; icon[2] = i2; icon[3] = i3
             logo["claude"] = lclaude; logo["codex"] = lcodex; logo["opencode"] = lopencode
             logo["relay"] = lrelay; logo["bugdesk"] = lbugdesk }
+    NF < 2 { next }
     {
+      norm()
       s = $1
       if (!(s in best)) { order[n++] = s; best[s] = 4; agents[s] = 0; logos[s] = ""; accts[s] = "" }
       r = rank($3, $4)
@@ -128,26 +142,54 @@ cmd_list() {
         key = (r == 0) ? sprintf("%015d", since[s]) : s
         printf "%d\t%s\t%s\t%s  %s%s%s%s%s%s\n", r, key, s, ic, name, pad, logos[s], lpad, tag, a
       }
-    }' | sort -t "$TAB" -k1,1n -k2,2 | cut -f3-
+    }' | sort -t "$TAB" -k1,1n -k2,2 | while IFS= read -r l; do printf '%s\n' "${l#*$TAB*$TAB}"; done
 }
 
 # The pane the switcher talks about: the session's most urgent agent, else its active pane.
-# Prints the panes() line for it.
+# Prints its line, cleaned up and joined by $US, with its age text appended.
+# Reads PANES: call `fetch -s -t "=<session>"` first.
 target_pane() {
-  local line
-  line=$(panes -s -t "=$1" | awk -F "$US" "$AWK_LIB"'
-    { r = rank($3, $4); if (r < 4 && (best == "" || r < br || (r == br && $5 < bs))) { best = $0; br = r; bs = $5 } }
-    $9 == 1 { active = $0 }
-    END { print (best != "") ? best : active }')
-  printf '%s\n' "$line"
+  # In bash rather than awk: one program less on every cursor move. Mirrors
+  # norm(), rank() and age() in AWK_LIB.
+  local l sess pane kind state since cmd win wname act msg pid acct r d ago
+  local best='' br=9 bs=0 active=''
+  while IFS="$US" read -r sess pane kind state since cmd win wname act msg pid acct; do
+    [ -n "$pane" ] || continue
+    if [ "$kind" = relay ] || [ "$kind" = bugdesk ]; then
+      if [[ $pid == +([0-9]) ]] && ! kill -0 "$pid" 2>/dev/null; then
+        if [ "$state" = working ]; then state=waiting msg='exited unexpectedly'
+        elif [ "$state" != waiting ]; then kind='' state='' acct=''; fi
+      fi
+    elif [[ $cmd == ?(-)@(bash|zsh|sh|fish|login) ]]; then kind='' state='' acct=''
+    fi
+    ago=''
+    if [ -n "$since" ]; then
+      d=$((now - since))
+      if ((d < 0)); then ago=''
+      elif ((d < 60)); then ago=${d}s
+      elif ((d < 3600)); then ago=$((d / 60))m
+      elif ((d < 86400)); then ago=$((d / 3600))h
+      else ago=$((d / 86400))d; fi
+    fi
+    l="$sess$US$pane$US$kind$US$state$US$since$US$cmd$US$win$US$wname$US$act$US$msg$US$pid$US$acct$US$ago"
+    case $kind:$state in
+      :*) r=4 ;; *:waiting) r=0 ;; *:working) r=1 ;; *:done) r=2 ;; *) r=3 ;;
+    esac
+    if ((r < 4)) && { [ -z "$best" ] || ((r < br)) || { ((r == br)) && ((${since:-0} < ${bs:-0})); }; }; then
+      best=$l br=$r bs=$since
+    fi
+    [ "$act" = 1 ] && active=$l
+  done <<<"${PANES//$TAB/$US}"
+  printf '%s\n' "${best:-$active}"
 }
 
 cmd_preview() {
-  local s=$1 line pane kind state since win wname msg acct colour icon lines out
-  load_colours
-  line=$(target_pane "$s")
+  local s=$1 line pane kind state since win wname msg acct ago colour icon lines border l t i last
+  local -a buf
+  fetch -s -t "=$s"
+  line=$(target_pane)
   [ -n "$line" ] || { echo "no session $s"; return; }
-  IFS="$US" read -r _ pane kind state since _ win wname _ msg _ acct <<<"$line"
+  IFS="$US" read -r _ pane kind state since _ win wname _ msg _ acct ago <<<"$line"
   case $state in
     waiting) colour=$C_WAITING ;; working) colour=$C_WORKING ;; done) colour=$C_DONE ;; *) colour=$DIM ;;
   esac
@@ -160,7 +202,7 @@ cmd_preview() {
   hdr+="$(ansi "$FG")$s $(ansi "$DIM")· $win:$wname"
   if [ -n "$kind" ]; then
     hdr+="  $(ansi "$colour")${state:-idle}"
-    [ -n "$since" ] && hdr+=" $(awk -v now="$(date +%s)" -v s="$since" "$AWK_LIB"' BEGIN { print age(s) }')"
+    [ -n "$ago" ] && hdr+=" $ago"
     case $acct in
       work) hdr+=" $(ansi "$C_WORK")work" ;;
       personal) hdr+=" $(ansi "$C_PERSONAL")personal" ;;
@@ -168,18 +210,27 @@ cmd_preview() {
     [ -n "$msg" ] && hdr+="$(ansi "$DIM") · $msg"
   fi
   printf '%s\033[0m\n' "$hdr"
-  printf '%s%s\033[0m\n' "$(ansi "$BORDER")" "$(printf '%*s' "${FZF_PREVIEW_COLUMNS:-80}" '' | sed 's/ /─/g')"
+  printf -v border '%*s' "${FZF_PREVIEW_COLUMNS:-80}" ''
+  printf '%s%s\033[0m\n' "$(ansi "$BORDER")" "${border// /─}"
   # The prompt sits at the bottom of the pane: drop trailing blank lines and
   # show the last screenful.
   lines=$(( ${FZF_PREVIEW_LINES:-40} - 2 ))
-  out=$(tmux capture-pane -ep -t "$pane" 2>/dev/null)
-  printf '%s\n' "$out" | awk '{ l[NR] = $0; t = $0; gsub(/\033\[[0-9;:]*[A-Za-z]/, "", t); if (t ~ /[^ \t]/) last = NR }
-    END { for (i = 1; i <= last; i++) print l[i] }' | tail -n "$lines"
+  i=0 last=-1
+  while IFS= read -r l; do
+    buf[i]=$l
+    t=${l//$'\033['*([0-9;:])[A-Za-z]/}
+    [[ $t == *[![:space:]]* ]] && last=$i
+    i=$((i + 1))
+  done < <(tmux capture-pane -ep -t "$pane" 2>/dev/null)
+  for ((i = last - lines + 1 < 0 ? 0 : last - lines + 1; i <= last; i++)); do
+    printf '%s\n' "${buf[i]}"
+  done
 }
 
 cmd_approve() {
   local line pane kind state
-  line=$(target_pane "$1")
+  fetch -s -t "=$1"
+  line=$(target_pane)
   IFS="$US" read -r _ pane kind state _ <<<"$line"
   [ "$state" = waiting ] || return 0
   case $kind in
@@ -198,10 +249,11 @@ cmd_approve() {
 # its most urgent agent if that is Claude, else its first Claude pane.
 cmd_move() {
   local line pane kind
-  line=$(target_pane "$1")
+  fetch -s -t "=$1"
+  line=$(target_pane)
   IFS="$US" read -r _ pane kind _ <<<"$line"
   if [ "$kind" != claude ]; then
-    pane=$(panes -s -t "=$1" | awk -F "$US" '$3 == "claude" { print $2; exit }')
+    pane=$(printf '%s\n' "$PANES" | awk -F '\t' '$3 == "claude" && $6 !~ /^-?(bash|zsh|sh|fish|login)$/ { print $2; exit }')
   fi
   if [ -z "$pane" ]; then
     tmux display-message -d 3000 "no Claude session in $1"
@@ -223,9 +275,9 @@ cmd_kill() {
 }
 
 cmd_header() {
-  load_colours
   local counts w k d
-  counts=$(panes -a | awk -F "$US" '$3 != "" { c[$4]++ } END { print c["waiting"] + 0, c["working"] + 0, c["done"] + 0 }')
+  fetch -a
+  counts=$(printf '%s\n' "$PANES" | awk -F '\t' "$AWK_LIB"'NF > 1 { norm(); if ($3 != "") c[$4]++ } END { print c["waiting"] + 0, c["working"] + 0, c["done"] + 0 }')
   read -r w k d <<<"$counts"
   printf '%s%s %d waiting  %s%s %d working  %s%s %d done\n%senter switch · ^y approve · ^o other account · ^w waiting only · ^x kill · ^r refresh · esc close\033[0m' \
     "$(ansi "$C_WAITING")" "$I_WAITING" "$w" "$(ansi "$C_WORKING")" "$I_WORKING" "$k" \
@@ -234,8 +286,8 @@ cmd_header() {
 
 cmd_toggle() {
   case $FZF_PROMPT in
-    *waiting*) printf "change-prompt(%s  )+reload('%s' list)" "$I_SEARCH" "$self" ;;
-    *) printf "change-prompt(%s waiting  )+reload('%s' list --waiting)" "$I_WAITING" "$self" ;;
+    *waiting*) printf "change-prompt(%s  )+reload(%s list)" "$I_SEARCH" "$run" ;;
+    *) printf "change-prompt(%s waiting  )+reload(%s list --waiting)" "$I_WAITING" "$run" ;;
   esac
 }
 
@@ -244,18 +296,20 @@ main() {
   case $client in *'#{'*) client='' ;; esac   # an unexpanded format: use the default client
   fzf=$(command -v fzf 2>/dev/null)
   [ -n "$fzf" ] || fzf=$HOME/.fzf/bin/fzf
-  load_colours
+  # Colours and the first list from one tmux call, in this process.
+  fetch -a
+  FETCHED=1
   # --no-popup: we already run in a popup, and FZF_DEFAULT_OPTS may say --tmux.
-  sel=$("$self" list | "$fzf" --ansi --delimiter "$TAB" --with-nth 2.. --accept-nth 1 \
+  sel=$(cmd_list | "$fzf" --ansi --delimiter "$TAB" --with-nth 2.. --accept-nth 1 \
     --no-popup --layout reverse --no-sort --cycle --info inline-right --pointer '▌' --gutter ' ' \
     --prompt "$I_SEARCH  " --header-first \
-    --preview "'$self' preview {1}" --preview-window right,50%,border-left,nowrap,~2 \
-    --bind "load:transform-header('$self' header)" \
-    --bind "ctrl-y:execute-silent('$self' approve {1})+reload('$self' list)+refresh-preview" \
-    --bind "ctrl-o:execute-silent('$self' move {1})+reload(sleep 1; '$self' list)+refresh-preview" \
-    --bind "ctrl-w:transform('$self' toggle)" \
-    --bind "ctrl-x:execute-silent('$self' kill {1} '$client')+reload('$self' list)" \
-    --bind "ctrl-r:reload('$self' list)+refresh-preview" \
+    --preview "$run preview {1}" --preview-window right,50%,border-left,nowrap,~2 \
+    --bind "load:transform-header($run header)" \
+    --bind "ctrl-y:execute-silent($run approve {1})+reload($run list)+refresh-preview" \
+    --bind "ctrl-o:execute-silent($run move {1})+reload(sleep 1; $run list)+refresh-preview" \
+    --bind "ctrl-w:transform($run toggle)" \
+    --bind "ctrl-x:execute-silent($run kill {1} '$client')+reload($run list)" \
+    --bind "ctrl-r:reload($run list)+refresh-preview" \
     --color "bg:$BG,fg:$FG,bg+:$SEL,fg+:$ACCENT:bold,hl:$ACCENT,hl+:$ACCENT:bold" \
     --color "border:$BORDER,separator:$BORDER,scrollbar:$BORDER,preview-border:$BORDER" \
     --color "info:$DIM,header:$DIM,prompt:$ACCENT,pointer:$ACCENT,gutter:$BG,query:$FG,spinner:$ACCENT") || exit 0
