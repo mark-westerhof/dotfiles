@@ -5,8 +5,9 @@
 # Usage: tmux-agent-sessions [client]
 #   enter switch · ctrl-y approve · ctrl-o move to the other Claude account ·
 #   ctrl-w waiting only · ctrl-x kill · ctrl-r refresh
-# fzf calls back into this script with: list [--waiting] | preview <session> |
-#   approve <session> | move <session> | kill <session> <client> | header | toggle
+# fzf calls back into this script with --eval "cmd_<name> args"; the same
+# subcommands also work by hand: list [--waiting] | preview <session> |
+#   approve <session> | move <session> | kill <session> <client> | toggle
 #
 # Speed: fzf runs a callback on every cursor move, and on the work Linux box the
 # endpoint agents (FortiEDR, FortiClient fmon) hold every exec for ~60ms and
@@ -16,7 +17,6 @@
 shopt -s extglob
 case $0 in /*) self=$0 ;; *) self=$PWD/${0#./} ;; esac
 here=${self%/*}
-run="'$BASH' '$self'"   # how fzf calls back: skips the env lookup of the shebang
 TAB=$'\t'
 US=$'\037'   # pane line separator: tmux escapes it in formats, but read keeps empty fields, unlike tabs
 now=${EPOCHSECONDS:-$(date +%s)}
@@ -84,6 +84,11 @@ function age(s,   d) {
   return int(d / 86400) "d"
 }'
 
+HELP='enter switch · ^y approve · ^o other account · ^w waiting only · ^x kill · ^r refresh · esc close'
+
+# The sessions for fzf, most urgent first, after two header lines (counts, keys).
+# The header comes with the list, not from a transform-header callback: fzf
+# waits for a transform, so the preview would start only after it.
 cmd_list() {
   local only_waiting=0
   [ "$1" = --waiting ] && only_waiting=1
@@ -99,7 +104,7 @@ cmd_list() {
     -v i0="$I_WAITING" -v i1="$I_WORKING" -v i2="$I_DONE" -v i3="$I_IDLE" \
     -v lclaude="$I_CLAUDE" -v lcodex="$I_CODEX" -v lopencode="$I_OPENCODE" \
     -v lrelay="$I_RELAY" -v lbugdesk="$I_BUGDESK" \
-    -v cwork="$(ansi "$C_WORK")" -v cpersonal="$(ansi "$C_PERSONAL")" "$AWK_LIB"'
+    -v cwork="$(ansi "$C_WORK")" -v cpersonal="$(ansi "$C_PERSONAL")" -v help="$HELP" "$AWK_LIB"'
     BEGIN { acol["work"] = cwork; acol["personal"] = cpersonal; col[0] = c0; col[1] = c1; col[2] = c2; col[3] = c3; icon[0] = i0; icon[1] = i1; icon[2] = i2; icon[3] = i3
             logo["claude"] = lclaude; logo["codex"] = lcodex; logo["opencode"] = lopencode
             logo["relay"] = lrelay; logo["bugdesk"] = lbugdesk }
@@ -110,6 +115,7 @@ cmd_list() {
       if (!(s in best)) { order[n++] = s; best[s] = 4; agents[s] = 0; logos[s] = ""; accts[s] = "" }
       r = rank($3, $4)
       if (r == 4) next
+      cnt[$4]++
       if (r < best[s] || (r == best[s] && $5 < since[s])) { best[s] = r; since[s] = $5 }
       lg = ($3 in logo) ? logo[$3] : logo["opencode"]
       logos[s] = logos[s] col[r] lg rst " "
@@ -120,6 +126,9 @@ cmd_list() {
       if (length(accts[s]) > aw) aw = length(accts[s])
     }
     END {
+      # The header, as fzf --header-lines: sorts first, with an empty session field.
+      printf "-1\t0\t\t%s%s %d waiting  %s%s %d working  %s%s %d done%s\n", c0, i0, cnt["waiting"], c1, i1, cnt["working"], c2, i2, cnt["done"], rst
+      printf "-1\t1\t\t%s%s%s\n", dim, help, rst
       for (k = 0; k < n; k++) if (length(order[k]) > w) w = length(order[k])
       for (k = 0; k < n; k++) {
         s = order[k]; r = best[s]
@@ -274,20 +283,10 @@ cmd_kill() {
   tmux kill-session -t "=$s" 2>/dev/null
 }
 
-cmd_header() {
-  local counts w k d
-  fetch -a
-  counts=$(printf '%s\n' "$PANES" | awk -F '\t' "$AWK_LIB"'NF > 1 { norm(); if ($3 != "") c[$4]++ } END { print c["waiting"] + 0, c["working"] + 0, c["done"] + 0 }')
-  read -r w k d <<<"$counts"
-  printf '%s%s %d waiting  %s%s %d working  %s%s %d done\n%senter switch · ^y approve · ^o other account · ^w waiting only · ^x kill · ^r refresh · esc close\033[0m' \
-    "$(ansi "$C_WAITING")" "$I_WAITING" "$w" "$(ansi "$C_WORKING")" "$I_WORKING" "$k" \
-    "$(ansi "$C_DONE")" "$I_DONE" "$d" "$(ansi "$DIM")"
-}
-
 cmd_toggle() {
   case $FZF_PROMPT in
-    *waiting*) printf "change-prompt(%s  )+reload(%s list)" "$I_SEARCH" "$run" ;;
-    *) printf "change-prompt(%s waiting  )+reload(%s list --waiting)" "$I_WAITING" "$run" ;;
+    *waiting*) printf "change-prompt(%s  )+reload(cmd_list)" "$I_SEARCH" ;;
+    *) printf "change-prompt(%s waiting  )+reload(cmd_list --waiting)" "$I_WAITING" ;;
   esac
 }
 
@@ -300,16 +299,18 @@ main() {
   fetch -a
   FETCHED=1
   # --no-popup: we already run in a popup, and FZF_DEFAULT_OPTS may say --tmux.
-  sel=$(cmd_list | "$fzf" --ansi --delimiter "$TAB" --with-nth 2.. --accept-nth 1 \
+  # --with-shell: fzf hands each callback ("cmd_preview 'dotfiles'") to this
+  # script, which evals it: one bash per callback instead of bash -c plus this.
+  sel=$(cmd_list | "$fzf" --with-shell "$BASH $self --eval" --ansi --delimiter "$TAB" --with-nth 2.. --accept-nth 1 \
     --no-popup --layout reverse --no-sort --cycle --info inline-right --pointer '▌' --gutter ' ' \
     --prompt "$I_SEARCH  " --header-first \
-    --preview "$run preview {1}" --preview-window right,50%,border-left,nowrap,~2 \
-    --bind "load:transform-header($run header)" \
-    --bind "ctrl-y:execute-silent($run approve {1})+reload($run list)+refresh-preview" \
-    --bind "ctrl-o:execute-silent($run move {1})+reload(sleep 1; $run list)+refresh-preview" \
-    --bind "ctrl-w:transform($run toggle)" \
-    --bind "ctrl-x:execute-silent($run kill {1} '$client')+reload($run list)" \
-    --bind "ctrl-r:reload($run list)+refresh-preview" \
+    --preview "cmd_preview {1}" --preview-window right,50%,border-left,nowrap,~2 \
+    --header-lines 2 \
+    --bind "ctrl-y:execute-silent(cmd_approve {1})+reload(cmd_list)+refresh-preview" \
+    --bind "ctrl-o:execute-silent(cmd_move {1})+reload(sleep 1; cmd_list)+refresh-preview" \
+    --bind "ctrl-w:transform(cmd_toggle)" \
+    --bind "ctrl-x:execute-silent(cmd_kill {1} '$client')+reload(cmd_list)" \
+    --bind "ctrl-r:reload(cmd_list)+refresh-preview" \
     --color "bg:$BG,fg:$FG,bg+:$SEL,fg+:$ACCENT:bold,hl:$ACCENT,hl+:$ACCENT:bold" \
     --color "border:$BORDER,separator:$BORDER,scrollbar:$BORDER,preview-border:$BORDER" \
     --color "info:$DIM,header:$DIM,prompt:$ACCENT,pointer:$ACCENT,gutter:$BG,query:$FG,spinner:$ACCENT") || exit 0
@@ -322,12 +323,12 @@ main() {
 }
 
 case $1 in
+  --eval) eval "$2" ;;   # a callback from fzf (--with-shell)
   list) shift; cmd_list "$@" ;;
   preview) cmd_preview "$2" ;;
   approve) cmd_approve "$2" ;;
   move) cmd_move "$2" ;;
   kill) cmd_kill "$2" "$3" ;;
-  header) cmd_header ;;
   toggle) cmd_toggle ;;
   *) main "$1" ;;
 esac

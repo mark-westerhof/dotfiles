@@ -38,7 +38,8 @@ USAGE_URL=https://api.anthropic.com/api/oauth/usage
 
 die() { printf 'ca: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
-now() { date +%s; }
+# Builtins where bash has them: on the work box every exec costs ~60ms.
+now() { printf '%s\n' "${EPOCHSECONDS:-$(date +%s)}"; }
 
 acct_dir() { case $1 in work) echo "$HOME/.claude" ;; personal) echo "$PDIR" ;; esac; }
 other() { [ "$1" = personal ] && echo work || echo personal; }
@@ -78,7 +79,7 @@ has_login() {
 # The login's JSON ({claudeAiOauth: {...}}), or nothing.
 creds_json() {
   if darwin; then security find-generic-password -s "$(keychain_svc "$1")" -w 2>/dev/null
-  else cat "$(acct_dir "$1")/.credentials.json" 2>/dev/null; fi
+  else local f; f=$(acct_dir "$1")/.credentials.json; [ -f "$f" ] && printf '%s\n' "$(<"$f")"; fi
 }
 # "Team seat", "Max 5x", … or nothing without a login.
 plan_name() {
@@ -98,7 +99,7 @@ to_epoch() {
 
 mode() {
   local m
-  m=$(cat "$CFG/mode" 2>/dev/null)
+  [ -f "$CFG/mode" ] && m=$(<"$CFG/mode")
   case $m in work|personal|auto) echo "$m" ;; *) echo auto ;; esac
 }
 
@@ -152,16 +153,19 @@ CLEAR_LIMIT='
        or (((.limited.window // "five_hour") as $w | .[$w].pct // 100) < 100 and (.limited.at // 0) < $now - 60)
      ) then .limited = null else . end'
 
-# The combined state of both accounts, and the pick, as JSON.
+# The combined state of both accounts, and the pick, as JSON; or with a jq
+# filter as $1, that filter's raw output (one jq for tmux-claude-accounts).
 state_json() {
-  local plogin=false psetup=false
+  local plogin=false psetup=false w=$CACHE/work.json p=$CACHE/personal.json raw=''
+  [ -f "$w" ] || w=/dev/null
+  [ -f "$p" ] || p=/dev/null
+  [ -n "$1" ] && raw=-r
   [ -d "$PDIR" ] && psetup=true
   [ -d "$PDIR" ] && has_login personal && plogin=true
-  jq -n --argjson now "$(now)" --arg mode "$(mode)" \
+  jq -n $raw --argjson now "$(now)" --arg mode "$(mode)" \
     --argjson warn "$WARN" --argjson s5 "$SWITCH_5H" --argjson s7 "$SWITCH_7D" \
     --argjson psetup "$psetup" --argjson plogin "$plogin" \
-    --slurpfile w <(cat "$CACHE/work.json" 2>/dev/null) \
-    --slurpfile p <(cat "$CACHE/personal.json" 2>/dev/null) '
+    --slurpfile w "$w" --slurpfile p "$p" '
     # A window whose reset has passed counts as 0%.
     def win($c; $k): ($c[$k] // {}) as $x
       | if $x.pct == null then {pct: 0, resets_at: null}
@@ -194,7 +198,7 @@ state_json() {
        elif ($W.back // 1e12) <= ($P.back // 1e12) then {pick: "work", why: "both"}
        else {pick: "personal", why: "both"} end) as $k
     | {now: $now, mode: $mode, warn: $warn, switch5: $s5, switch7: $s7, personal_setup: $psetup,
-       both: ($W.limited and $P.limited and $P.ok), work: $W, personal: $P} + $k'
+       both: ($W.limited and $P.limited and $P.ok), work: $W, personal: $P} + $k'"${1:+ | $1}"
 }
 
 # --- subcommands -------------------------------------------------------------
@@ -696,7 +700,7 @@ case $1 in
   move) shift; cmd_move "$@" ;;
   menu) shift; cmd_menu "$@" ;;
   menu-mode) cmd_menu_mode "$2" ;;
-  state) state_json ;;
+  state) state_json "$2" ;;
   plan) valid_acct "$2" || die "usage: ca plan work|personal"; plan_name "$2" ;;
   -h|--help|help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (ca help)" ;;
