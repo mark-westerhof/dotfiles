@@ -40,7 +40,8 @@ load_colours() {
 # An agent pane back at a plain shell (agent killed without SessionEnd) reads as no agent.
 # relay and Bug Desk report from outside their pane, which is usually at a shell,
 # so their recorded pid decides instead: dead while working reads as waiting
-# ("exited unexpectedly"), dead while waiting stays waiting, dead otherwise is no agent.
+# ("exited unexpectedly"), dead while waiting stays waiting until you have seen
+# it (tmux-agent-state --sweep), dead otherwise is no agent.
 panes() {
   tmux list-panes "$@" -F "#{session_name}$TAB#{pane_id}$TAB#{@agent_kind}$TAB#{@agent_state}$TAB#{@agent_since}$TAB#{pane_current_command}$TAB#{window_index}$TAB#{window_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_msg}$TAB#{@agent_pid}$TAB#{@agent_account}" 2>/dev/null |
     awk -F '\t' -v OFS="$US" '
@@ -78,6 +79,8 @@ cmd_list() {
   load_colours
   local only_waiting=0
   [ "$1" = --waiting ] && only_waiting=1
+  # Dead relay and Bug Desk runs you have seen leave their pane first.
+  "$(dirname "$self")/tmux-agent-state" --sweep
   panes -a | awk -F "$US" -v now="$(date +%s)" -v only="$only_waiting" \
     -v c0="$(ansi "$C_WAITING")" -v c1="$(ansi "$C_WORKING")" -v c2="$(ansi "$C_DONE")" -v c3="$(ansi "$DIM")" \
     -v dim="$(ansi "$DIM")" -v rst=$'\033[0m' \

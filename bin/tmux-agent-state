@@ -12,13 +12,41 @@
 #                  when set (empty unsets it), else for claude from CLAUDE_CONFIG_DIR
 #   @agent_pid     $TMUX_AGENT_PID: the orchestrator process (relay, bugdesk), so
 #                  the readers can tell a run that died from one that is still on
+#                  For relay and bugdesk @agent_session is $TMUX_AGENT_SESSION, the
+#                  run's id: a run reporting from a new pane (resumed elsewhere)
+#                  takes its state off the pane it reported to before.
 # Usage: tmux-agent-state <kind> <idle|working|waiting|done|clear> [msg]
+#        tmux-agent-state --sweep
+# --sweep takes a dead relay or Bug Desk run off its pane once you have seen it:
+# the pane is the active one in a client that had a keypress since the state
+# began. Until then a run that stopped on you (blocked, failed, exited) waits.
+# The readers call it when they find such a pane.
 # relay and Bug Desk report one run as one agent, from outside their pane's
 # foreground process. They set TMUX_AGENT_STATE=off for the agents they start,
 # whose own hooks would otherwise write onto the orchestrator's pane.
 # With no msg and a hook JSON on stdin, the message comes from that JSON.
 # Prints nothing and always exits 0: for Codex PermissionRequest an empty
 # reply means "no decision", so the normal approval prompt still shows.
+if [ "$1" = --sweep ]; then
+  TAB=$(printf '\t')
+  clients=$(tmux list-clients -F "#{client_session}$TAB#{client_activity}" 2>/dev/null)
+  [ -n "$clients" ] || exit 0
+  tmux list-panes -a -f '#{m/r:^(relay|bugdesk)$,#{@agent_kind}}' \
+    -F "#{pane_id}$TAB#{session_name}$TAB#{&&:#{window_active},#{pane_active}}$TAB#{@agent_pid}$TAB#{@agent_since}" 2>/dev/null |
+    while IFS=$TAB read -r id sess active pid since; do
+      [ "$active" = 1 ] || continue
+      case $pid in ''|*[!0-9]*) continue ;; esac
+      kill -0 "$pid" 2>/dev/null && continue
+      seen=$(printf '%s\n' "$clients" | awk -F '\t' -v s="$sess" -v t="${since:-0}" '$1 == s && $2 > t { print 1; exit }')
+      [ -n "$seen" ] || continue
+      tmux set -pu -t "$id" @agent_kind \; set -pu -t "$id" @agent_state \; \
+        set -pu -t "$id" @agent_since \; set -pu -t "$id" @agent_msg \; \
+        set -pu -t "$id" @agent_session \; set -pu -t "$id" @agent_pid \; \
+        set -pu -t "$id" @agent_account 2>/dev/null
+    done
+  exit 0
+fi
+
 kind=$1 state=$2 msg=$3
 [ "$TMUX_AGENT_STATE" = off ] && exit 0
 [ -n "$kind" ] && [ -n "$state" ] || exit 0
@@ -70,6 +98,22 @@ if [ -n "$shared" ] && [ -n "$cwd$session" ]; then
 fi
 [ -n "$pane" ] || exit 0
 
+# An orchestrator's run id; the same run's state on any other pane is stale.
+case $kind in
+  relay|bugdesk)
+    session=$TMUX_AGENT_SESSION
+    if [ -n "$session" ]; then
+      tmux list-panes -a -F "#{pane_id}|#{@agent_kind}|#{@agent_session}" 2>/dev/null |
+        while IFS='|' read -r id k s; do
+          [ "$id" != "$pane" ] && [ "$k" = "$kind" ] && [ "$s" = "$session" ] || continue
+          tmux set -pu -t "$id" @agent_kind \; set -pu -t "$id" @agent_state \; \
+            set -pu -t "$id" @agent_since \; set -pu -t "$id" @agent_msg \; \
+            set -pu -t "$id" @agent_session \; set -pu -t "$id" @agent_pid \; \
+            set -pu -t "$id" @agent_account 2>/dev/null
+        done
+    fi ;;
+esac
+
 if [ "$state" = clear ]; then
   tmux set -pu -t "$pane" @agent_kind \; set -pu -t "$pane" @agent_state \; \
     set -pu -t "$pane" @agent_since \; set -pu -t "$pane" @agent_msg \; \
@@ -82,7 +126,7 @@ old=$(tmux display -p -t "$pane" '#{@agent_state}' 2>/dev/null)
 set -- set -p -t "$pane" @agent_kind "$kind" \; set -p -t "$pane" @agent_state "$state"
 [ "$old" != "$state" ] && set -- "$@" \; set -p -t "$pane" @agent_since "$(date +%s)"
 [ -n "$msg" ] && set -- "$@" \; set -p -t "$pane" @agent_msg "$msg"
-[ -n "$session" ] && { [ -n "$shared" ] || [ "$kind" = claude ]; } && set -- "$@" \; set -p -t "$pane" @agent_session "$session"
+[ -n "$session" ] && set -- "$@" \; set -p -t "$pane" @agent_session "$session"
 # The Claude account: work means CLAUDE_CONFIG_DIR unset (see bin/ca).
 account=''
 if [ -n "${TMUX_AGENT_ACCOUNT+x}" ]; then
