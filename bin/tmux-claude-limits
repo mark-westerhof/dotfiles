@@ -10,6 +10,11 @@
 [ -d "$HOME/.claude-personal" ] || exit 0
 CA=$HOME/.local/bin/ca
 [ -x "$CA" ] || exit 0
+# Saved output while ca's mode and caches are unchanged (tmux-status-cache.sh).
+. "${BASH_SOURCE%/*}/tmux-status-cache.sh" 2>/dev/null &&
+  status_cache limits 15 '' "$HOME/.config/claude-accounts/mode" \
+    "$HOME/.cache/claude-accounts/work.json" "$HOME/.cache/claude-accounts/personal.json" && exit 0
+declare -F status_cache_save >/dev/null || status_cache_save() { printf '%s' "$1"; }
 DIM='#5c6370' BG='#282c34' YELLOW='#e5c07b' RED='#e06c75'
 I_WORK=$'\xf3\xb0\x83\x96'      # nf-md-briefcase (U+F00D6)
 I_PERSONAL=$'\xf3\xb0\x8b\x9c'  # nf-md-home (U+F02DC)
@@ -35,8 +40,9 @@ IFS=$'\x1f' read -r pick mode why both wback ppct pback <<<"$(jq -r '[
 clock() {
   [ -n "$1" ] || return 0
   local f='%a %H:%M'
-  [ $(($1 - $(date +%s))) -lt 72000 ] && f=%H:%M
-  date -d "@$1" "+$f" 2>/dev/null || date -r "$1" "+$f"
+  [ $(($1 - ${EPOCHSECONDS:-$(date +%s)})) -lt 72000 ] && f=%H:%M
+  if [ "${BASH_VERSINFO[0]}" -ge 5 ]; then printf "%($f)T" "$1"
+  else date -d "@$1" "+$f" 2>/dev/null || date -r "$1" "+$f"; fi
 }
 icon() { [ "$1" = personal ] && printf '%s' "$I_PERSONAL" || printf '%s' "$I_WORK"; }
 colour() { [ "$1" = personal ] && printf '%s' "$C_PERSONAL" || printf '%s' "$C_WORK"; }
@@ -67,4 +73,5 @@ else
     out="#[fg=$DIM]$(icon "$pick") "
   fi
 fi
-printf '#[range=user|limits]%s#[norange]#[fg=%s]│ ' "$out" "$DIM"
+printf -v out '#[range=user|limits]%s#[norange]#[fg=%s]│ ' "$out" "$DIM"
+status_cache_save "$out"

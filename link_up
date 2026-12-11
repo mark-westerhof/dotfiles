@@ -69,6 +69,7 @@ chmod +x ~/.local/bin/tree-sitter
 
 # Git and agent segments for the tmux bar, and the agent-aware session switcher
 ln -sf $CHECKOUT_PATH/bin/tmux-git-status ~/.local/bin/tmux-git-status
+ln -sf $CHECKOUT_PATH/bin/tmux-status-cache.sh ~/.local/bin/tmux-status-cache.sh
 ln -sf $CHECKOUT_PATH/bin/tmux-agent-state ~/.local/bin/tmux-agent-state
 ln -sf $CHECKOUT_PATH/bin/tmux-agent-tally ~/.local/bin/tmux-agent-tally
 ln -sf $CHECKOUT_PATH/bin/tmux-agent-sessions ~/.local/bin/tmux-agent-sessions

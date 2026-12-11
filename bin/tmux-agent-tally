@@ -3,6 +3,10 @@
 # on the server waits for input, then counts of working and finished agents.
 # Prints nothing when no agent runs, so the segment and its separator vanish.
 # The pill is a range=user|agents, so clicking it opens tmux-agent-sessions.
+# $1 is a fingerprint of every pane's agent state from tmux.conf: the saved
+# output stands while it is unchanged (tmux-status-cache.sh).
+. "${BASH_SOURCE%/*}/tmux-status-cache.sh" 2>/dev/null && status_cache tally 15 "$1" && exit 0
+declare -F status_cache_save >/dev/null || status_cache_save() { printf '%s' "$1"; }
 DIM='#5c6370' BG='#282c34'
 HAND=$'\xf3\xb0\xb9\x87'     # nf-md-hand_back_right (U+F0E47)
 CLOCK=$'\xf3\xb0\xa6\x96'    # nf-md-progress_clock (U+F0996)
@@ -20,7 +24,7 @@ count() {
         # on its own and waits on you; one that died done or idle is gone.
         # Once you have seen it, tmux-agent-state --sweep takes it off the pane.
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-          [ "$active" = 1 ] && [ -z "$swept" ] && swept=1 && "$(dirname "$0")/tmux-agent-state" --sweep && return 1
+          [ "$active" = 1 ] && [ -z "$swept" ] && swept=1 && "${0%/*}/tmux-agent-state" --sweep && return 1
           case $state in working|waiting) state=waiting ;; *) continue ;; esac
         fi ;;
       *)
@@ -37,7 +41,7 @@ count() {
 # A sweep changes the panes: count them again.
 count || count
 
-[ $((waiting + working + finished)) -gt 0 ] || exit 0
+[ $((waiting + working + finished)) -gt 0 ] || { status_cache_save ''; exit 0; }
 
 colours=$(tmux show -gv @agent_waiting \; show -gv @agent_working \; show -gv @agent_done 2>/dev/null)
 { read -r W; read -r K; read -r D; } <<<"$colours"
@@ -47,4 +51,5 @@ out=''
 [ "$waiting" -gt 0 ] && out+="#[range=user|agents]#[fg=$W]$LEFT#[bg=$W,fg=$BG,bold] $HAND  $waiting waiting #[bg=default,fg=$W]$RIGHT#[norange,nobold] "
 [ "$working" -gt 0 ] && out+="#[fg=$K]$CLOCK $working "
 [ "$finished" -gt 0 ] && out+="#[fg=$D]$CHECK $finished "
-printf '%s#[fg=%s]│ ' "$out" "$DIM"
+printf -v out '%s#[fg=%s]│ ' "$out" "$DIM"
+status_cache_save "$out"

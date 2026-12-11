@@ -8,7 +8,13 @@ accent=${2:-#61afef}
 FG='#abb2bf' MUTED='#7f848e' DIM='#5c6370' GREEN='#98c379' RED='#e06c75'
 ICON=$'\xee\x82\xa0'   # nerd font branch glyph (U+E0A0)
 
-status=$(git -C "$path" status --porcelain=v2 --branch 2>/dev/null) || exit 0
+# Saved output for this path and accent for 5 s (tmux-status-cache.sh).
+. "${BASH_SOURCE%/*}/tmux-status-cache.sh" 2>/dev/null && status_cache "git${path//\//%}" 5 "$accent" && exit 0
+declare -F status_cache_save >/dev/null || status_cache_save() { printf '%s' "$1"; }
+
+# --no-optional-locks: a status bar must not take the index lock from a git
+# command you are running.
+status=$(git --no-optional-locks -C "$path" status --porcelain=v2 --branch 2>/dev/null) || { status_cache_save ''; exit 0; }
 
 branch='' oid='' ahead=0 behind=0 untracked=0
 while IFS= read -r line; do
@@ -23,12 +29,13 @@ done <<<"$status"
 
 # Staged and unstaged line counts against HEAD; a repo without commits only has the index.
 if [[ $oid == '(initial)' ]]; then
-  stat=$(git -C "$path" diff --shortstat --cached 2>/dev/null)
+  stat=$(git --no-optional-locks -C "$path" diff --shortstat --cached 2>/dev/null)
 else
-  stat=$(git -C "$path" diff --shortstat HEAD 2>/dev/null)
+  stat=$(git --no-optional-locks -C "$path" diff --shortstat HEAD 2>/dev/null)
 fi
-added=$(sed -n 's/.* \([0-9]*\) insertion.*/\1/p' <<<"$stat")
-deleted=$(sed -n 's/.* \([0-9]*\) deletion.*/\1/p' <<<"$stat")
+added='' deleted=''
+[[ $stat =~ ([0-9]+)\ insertion ]] && added=${BASH_REMATCH[1]}
+[[ $stat =~ ([0-9]+)\ deletion ]] && deleted=${BASH_REMATCH[1]}
 
 out="#[fg=$accent]$ICON #[fg=$FG]$branch "
 [[ ${added:-0} -gt 0 ]] && out+="#[fg=$GREEN]+$added "
@@ -36,4 +43,5 @@ out="#[fg=$accent]$ICON #[fg=$FG]$branch "
 [[ $untracked -gt 0 ]] && out+="#[fg=$MUTED]?$untracked "
 [[ $ahead -gt 0 ]] && out+="#[fg=$MUTED]↑$ahead "
 [[ $behind -gt 0 ]] && out+="#[fg=$MUTED]↓$behind "
-printf '%s#[fg=%s]│ ' "$out" "$DIM"
+printf -v out '%s#[fg=%s]│ ' "$out" "$DIM"
+status_cache_save "$out"
