@@ -6,5 +6,10 @@
   "enabledPlugins": {
     "cc-plugin-plan@builtin": false
   },
-  "idleCompaction": false
+  "idleCompaction": false,
+  "statusLine": {
+    "type": "command",
+    "command": "~/claude-statusline.sh",
+    "refreshInterval": 60
+  }
 }
