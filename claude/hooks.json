@@ -91,6 +91,26 @@
           }
         ]
       }
+    ],
+    "Interrupt": [
+      {
+        "matcher": "user",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/tmux-agent-state claude idle"
+          }
+        ]
+      },
+      {
+        "matcher": "session|system",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/tmux-agent-state claude waiting 'interrupted'"
+          }
+        ]
+      }
     ]
   }
 }
