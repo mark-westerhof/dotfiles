@@ -41,17 +41,14 @@ ln -sf $CHECKOUT_PATH/opencode/tui.json ~/.config/opencode/tui.json
 
 # Agent states for the tmux bar and session switcher (bin/tmux-agent-state).
 # Codex reads a standalone ~/.codex/hooks.json; opencode loads plugins from its
-# plugins directory. Claude's settings.json is local with many other keys, so
-# the hooks are merged into it (backup first); re-running the merge is harmless.
+# plugins directory.
 mkdir -p ~/.codex ~/.config/opencode/plugins
 ln -sf $CHECKOUT_PATH/codex/hooks.json ~/.codex/hooks.json
 ln -sf $CHECKOUT_PATH/opencode/plugins/tmux-agents.ts ~/.config/opencode/plugins/tmux-agents.ts
-if [ -f ~/.claude/settings.json ]; then
-    cp ~/.claude/settings.json ~/.claude/settings.json.bak
-    jq -s '.[0] * .[1]' ~/.claude/settings.json.bak $CHECKOUT_PATH/claude/hooks.json > ~/.claude/settings.json
-else
-    cp $CHECKOUT_PATH/claude/hooks.json ~/.claude/settings.json
-fi
+
+# Claude's settings.json is local with many other keys, so the hooks and shared
+# settings are merged into it. Run bin/claude-settings alone to update just this.
+$CHECKOUT_PATH/bin/claude-settings
 
 # Tree-sitter CLI, which nvim-treesitter (main branch) uses to compile parsers.
 # Taken from the release binary rather than npm: grammar repos list

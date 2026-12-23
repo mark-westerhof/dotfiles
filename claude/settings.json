@@ -1,0 +1,9 @@
+{
+  "env": {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1M"
+  },
+  "showClearContextOnPlanAccept": true,
+  "enabledPlugins": {
+    "cc-plugin-plan@builtin": false
+  }
+}

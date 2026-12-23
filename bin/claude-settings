@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Merge the shared Claude Code settings (claude/settings.json) and the tmux
+# hooks (claude/hooks.json) into this machine's ~/.claude/settings.json.
+# Keys set in the repo win; every other local key is kept. Safe to re-run.
+# The personal account shares the file through bin/ca's symlink.
+set -euo pipefail
+
+REPO="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
+DEST=$HOME/.claude/settings.json
+
+mkdir -p "$HOME/.claude"
+[ -s "$DEST" ] || echo '{}' > "$DEST"
+
+# Merge to a temp file first, so a failed jq leaves the settings untouched.
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+jq -s '.[0] * .[1] * .[2]' "$DEST" "$REPO/claude/settings.json" "$REPO/claude/hooks.json" > "$tmp"
+
+if cmp -s "$tmp" "$DEST"; then
+    echo "Claude settings already up to date"
+else
+    cp "$DEST" "$DEST.bak"
+    cat "$tmp" > "$DEST"
+    echo "Claude settings updated (previous version in $DEST.bak)"
+fi
